@@ -37,11 +37,30 @@ Each milestone is reviewed before the next one starts.
 **M0 — Dump tooling (done)**
 `xiso.py` reads the disc image and `xex_info.py` reads the XEX header.
 
-**M1 — Recompile on PC**
-- Build XenonRecomp. Decrypt and decompress the XEX, then run XenonAnalyse to find
-  function boundaries and jump tables.
-- Write `config/kfp.toml` with setjmp/longjmp, savegpr/restgpr and mid-asm hooks.
-- Goal: the generated C++ compiles cleanly for x64 and for arm64 (NDK).
+**M1 — Recompile on PC (done 2026-12-15)**
+- XenonRecomp is pinned at `ddd128b`, plus
+  `patches/xenonrecomp/0001-integer-vmx-and-cr-ops.patch`. The patch adds 29 ops that
+  KFP uses and upstream lacks:
+  - integer VMX: `vslh`, `vsrah`, `vsubshs`, `vspltish`, `vaddsws`, `vpk*`, `vcmp*h`,
+    `vctuxs`, `vrfip`, `vsel128`, …
+  - CR/GPR ops: `cror`, `crorc`, `eqv`
+  - the CR6 update on `vcmpgtuh.`
+
+  About 7,300 call sites use these ops, mostly media-codec code at
+  `0x8265xxxx`–`0x826Dxxxx` and in the `.embsec_*` sections.
+- `config/kfp.toml` holds the save/restore helper addresses (found by `tools/xexscan`)
+  and 49 explicit function bounds (from `tools/fix_switch_funcs.py`). Those bounds cover
+  leaf functions without `.pdata` entries, where XenonRecomp's analyser stops at
+  `bctr`.
+- `config/kfp_switch_tables.toml` holds the 493 jump tables XenonAnalyse found, plus 2
+  added by hand (u16 offset tables at `823D6168` and `824F0490`).
+- Result: 139 C++ files, about 35k functions. The recompiler log is clean apart from
+  177 data words at the end of `.text` (`828DEC68`–`828DEF44`). Everything compiles
+  with no errors for x64 (clang 23) and for Android arm64 (NDK 30).
+- Not done yet: setjmp/longjmp addresses (no fixed byte pattern; only needed if the
+  game uses them).
+- Not done yet: the new ops are untested at runtime. Check them against Xenia/real
+  hardware semantics in M2.
 
 **M2 — Boot on PC (headless)**
 - Minimal kernel/XAM: memory, threads, events, file I/O mapped to the user's extracted

@@ -1,0 +1,143 @@
+#!/usr/bin/env python3
+"""Work out real function bounds for jump tables XenonRecomp splits wrongly.
+
+XenonRecomp takes function sizes from .pdata. Leaf functions without a .pdata
+entry are sized by its own analyser, which stops at a `bctr` and so cuts
+jump-table functions short ("Switch case ... is trying to jump outside
+function"). This script takes those errors from a recomp log, finds each
+function's true extent from its own branches, and writes the result between
+the "# BEGIN functions" / "# END functions" markers of the recompiler TOML.
+
+    python tools/fix_switch_funcs.py <decrypted image> <recomp.log> <switch_tables.toml> <kfp.toml>
+
+The decrypted image comes from `xexscan default.xex --dump`.
+"""
+import bisect
+import re
+import struct
+import sys
+import tomllib
+
+BASE = 0x82000000
+TEXT_END = 0x828DEF48
+BLR, BCTR = 0x4E800020, 0x4E800420
+
+
+def main(image_path, log_path, switch_path, toml_path):
+    img = open(image_path, "rb").read()
+    u32 = lambda a: struct.unpack_from(">I", img, a - BASE)[0]
+
+    # .pdata: section bounds from the PE header would be nicer; these come from xexscan
+    pd = []
+    for o in range(0x820CD000 - BASE, 0x820EDF20 - BASE, 8):
+        a, w = struct.unpack_from(">II", img, o)
+        if a:
+            pd.append((a, ((w >> 8) & 0x3FFFFF) * 4))
+    pd.sort()
+    pstarts = [a for a, _ in pd]
+
+    switches = {}
+    for s in tomllib.load(open(switch_path, "rb"))["switch"]:
+        switches[s["base"]] = s["labels"]
+
+    bad = sorted({int(m.group(1), 16) for m in
+                  re.finditer(r"Switch case at ([0-9A-F]+) is trying", open(log_path).read())})
+
+    def is_term(insn):
+        return insn in (BLR, BCTR) or ((insn >> 26) == 18 and not insn & 3)
+
+    def branch_target(a, insn):
+        op = insn >> 26
+        if op == 16 and not insn & 3:   # bc, not absolute, no link
+            d = insn & 0xFFFC
+            return a + (d - 0x10000 if d & 0x8000 else d)
+        if op == 18 and not insn & 3:   # b
+            d = insn & 0x3FFFFFC
+            return a + (d - 0x4000000 if d & 0x2000000 else d)
+        return None
+
+    def region_for(addr):
+        """[lo, hi) the function may occupy: between .pdata functions it does not belong to."""
+        i = bisect.bisect_right(pstarts, addr) - 1
+        if i >= 0 and pd[i][0] <= addr < pd[i][0] + pd[i][1]:
+            return pd[i][0], pd[i][0] + pd[i][1], True
+        lo = pd[i][0] + pd[i][1] if i >= 0 else 0x820F0000
+        hi = pd[i + 1][0] if i + 1 < len(pd) else TEXT_END
+        return lo, hi, False
+
+    funcs = {}
+    for sw in bad:
+        lo, hi, in_pdata = region_for(sw)
+        if in_pdata:
+            # The switch is in a .pdata function; the bad split comes from a stub
+            # just before it that the analyser ran into it. Bound that stub.
+            stub = lo - 4
+            while stub > BASE and not is_term(u32(stub - 4)) and u32(stub - 4) != 0:
+                stub -= 4
+            funcs[stub] = lo - stub
+            funcs[lo] = hi - lo
+            continue
+
+        # start: latest point after a terminator/padding that nothing earlier branches past
+        start = sw
+        while start > lo and not (is_term(u32(start - 4)) or u32(start - 4) == 0):
+            start -= 4
+        while u32(start) == 0:
+            start += 4
+
+        # grow both ways until every branch/case label inside stays inside,
+        # the start follows a terminator/padding and the end is a terminator
+        end = max(switches.get(sw, [sw])) + 4
+
+        def back_to_boundary(a):
+            while a > lo and not (is_term(u32(a - 4)) or u32(a - 4) == 0):
+                a -= 4
+            return a
+
+        changed = True
+        while changed:
+            changed = False
+            for a in range(start, end, 4):
+                targets = list(switches.get(a, []))
+                t = branch_target(a, u32(a))
+                if t is not None and lo <= t < hi:
+                    targets.append(t)
+                for t in targets:
+                    if t >= end:
+                        end = t + 4; changed = True
+                    if t < start:
+                        start = back_to_boundary(t); changed = True
+            while end < hi and not is_term(u32(end - 4)):
+                end += 4; changed = True
+            # code in [lo, start) that branches into us belongs to us too
+            for a in range(lo, start, 4):
+                t = branch_target(a, u32(a))
+                if t is not None and start <= t < end:
+                    start = back_to_boundary(a); changed = True
+                    break
+
+        # merge with an overlapping range from another switch in the same function
+        for f0, size in list(funcs.items()):
+            if f0 < end and start < f0 + size:
+                start, end = min(start, f0), max(end, f0 + size)
+                del funcs[f0]
+        funcs[start] = end - start
+
+    lines = ["# BEGIN functions (generated by tools/fix_switch_funcs.py)", "functions = ["]
+    lines += [f"    {{ address = 0x{a:X}, size = 0x{s:X} }}," for a, s in sorted(funcs.items())]
+    lines += ["]", "# END functions"]
+    block = "\n".join(lines)
+
+    text = open(toml_path, encoding="utf-8").read()
+    if "# BEGIN functions" in text:
+        text = re.sub(r"# BEGIN functions.*?# END functions", lambda _: block, text, flags=re.S)
+    else:
+        text = text.replace("\n# setjmp", "\n" + block + "\n\n# setjmp", 1)
+    open(toml_path, "w", encoding="utf-8", newline="\n").write(text)
+    print(f"{len(bad)} bad switches -> {len(funcs)} function entries written to {toml_path}")
+
+
+if __name__ == "__main__":
+    if len(sys.argv) != 5:
+        raise SystemExit(__doc__)
+    main(*sys.argv[1:])

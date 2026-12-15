@@ -4,7 +4,8 @@ An unofficial static recompilation of **DreamWorks Kung Fu Panda** (Xbox 360, 20
 to native Android arm64. The primary target is the **AYN Thor Pro** (Snapdragon 8 Gen 2,
 Adreno 740, Android 13, Vulkan).
 
-> **Status: research / scaffolding.** Nothing runs yet. See [docs/PLAN.md](docs/PLAN.md).
+> **Status: M1 done.** The game's code recompiles to C++ that builds for x64 and Android
+> arm64. Nothing runs yet. See [docs/PLAN.md](docs/PLAN.md).
 
 ## You need your own game
 
@@ -39,13 +40,25 @@ The approach follows the existing 360 → Android recomps, in particular
 [cod4-recomp](https://github.com/yassinsolim/cod4-recomp), the first one shown running on
 the AYN Thor.
 
-## Tools available now
+## Recompiling (PC, M1)
+
+Needs clang 18 or newer (tested with llvm-mingw clang 23), CMake, Ninja and Python 3.11
+or newer. The arm64 check also needs the Android NDK (tested with r30).
 
 ```sh
-python tools/xiso.py list    "Kung Fu Panda.iso"
+git submodule update --init --recursive
 python tools/xiso.py extract "Kung Fu Panda.iso" game --only default.xex
-python tools/xex_info.py     game/default.xex
+python tools/xex_info.py game/default.xex          # check title 415607F2 / media 447BEEBA
+tools/build_xenonrecomp.sh                         # applies patches/xenonrecomp, builds the tools
+build/xenonrecomp/XenonRecomp/XenonRecomp config/kfp.toml thirdparty/XenonRecomp/XenonUtils/ppc_context.h
+tools/compile_ppc.sh x64                           # or: NDK_BIN=... tools/compile_ppc.sh arm64
 ```
+
+Other tools:
+- `tools/xexscan`: decrypts the XEX and finds the register save/restore helpers. It can
+  also dump the decrypted image.
+- `tools/fix_switch_funcs.py`: rebuilds the explicit function bounds in
+  `config/kfp.toml` from a recompiler log.
 
 ## Licence
 
