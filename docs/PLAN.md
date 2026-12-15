@@ -99,17 +99,59 @@ Each milestone is reviewed before the next one starts.
   - `XMsgStartIORequestEx` is still a stub.
   - The new VMX ops are still unverified against hardware.
 
-**M3 — Graphics**
-- Translate the shaders offline (XenosRecomp or a SPIR-V path) and build a Vulkan
-  backend for the D3D9-on-Xenos calls: textures, tiling, EDRAM resolves.
-- Goal: the front-end menu renders on PC.
+**M3 — Graphics (done 2026-12-15)**
+- The project moved to the [ReXGlue SDK](https://github.com/rexglue/rexglue-sdk) v0.15.0
+  (submodule `thirdparty/rexglue-sdk`). It has its own codegen, a Xenia-derived kernel,
+  and a Xenos GPU with Vulkan and D3D12 drivers and an Android surface. That replaces
+  writing our own Vulkan backend.
+  - Project files: `kfp_manifest.toml`, `CMakeLists.txt`, `CMakePresets.json`, `src/`.
+  - `rexglue codegen` recompiles `default.xex` in about 17 s. It needed none of M1's
+    hand-made function bounds or jump tables, and produced 23,249 functions with no
+    warnings.
+- Build on Windows: llvm-mingw's clang 23 targeting `x86_64-pc-windows-msvc`, linked
+  with MSVC `link.exe` (preset `win-amd64-llvm-mingw`). Run `tools\vsenv.bat call
+  tools\kfp_build.bat`. The SDK's own `rexglue` tool is built with
+  `tools\rexsdk_configure.bat` + `tools\rexsdk_build.bat Release rexglue`.
+- SDK fix: `patches/rexglue-sdk/0001-reset-write-pointer-on-ring-init.patch`, applied by
+  `kfp_build.bat`.
+  - The problem: KFP initialises the GPU ring buffer twice. ReXGlue reset only the read
+    index, so the old write index (0x1F) was applied to the new ring. The GPU then ran
+    the whole empty ring, and D3D waited forever for ring space after two frames.
+  - The fix: ring init now also resets the write pointer, as the hardware does.
+- Result (Vulkan, RTX 3060 Ti): the Luxoflux, DreamWorks and Activision movies play;
+  the front-end level loads at about 50 s; the title screen ("Press START button")
+  renders correctly; the attract movie loops. About 40 fps presented.
+- Test tools:
+  - `tools/run_kfp.ps1` runs the game in a window that never takes focus, takes
+    screenshots and can sample stacks.
+  - `tools/wincap` captures one window with Windows Graphics Capture.
+  - `tools/stacksample` samples every thread's host stack with PDB symbols; recompiled
+    frames read `sub_82xxxxxx`.
+- Still open:
+  - A rare crash (1 in 4 runs): a job reads the job system's "current context" global
+    at `0x82B09D24` after another thread cleared it (null+0x344 in `sub_826F5ED0`).
+    Probably a race that our timing exposes; look at it in M4/M5.
+  - Input past the title screen isn't tested yet.
+- The M2 runtime (`runtime/`, `tools/build_runtime.sh`) is kept as reference only.
 
 **M4 — Android / AYN Thor**
-- Gradle + NDK APK, Vulkan on the Adreno 740, gamepad input from the Thor's controller,
-  and storage access to the user's ISO.
-- Decide between building on PC and building on the device (the CoD4 approach: a
-  bundled clang compiles in about 2 minutes on the Thor).
-- Goal: the menu runs on the Thor.
+- Gradle + NDK APK built on ReXGlue's Android support (`REX_PLATFORM_ANDROID`,
+  `surface_android`; see redahm-android), Vulkan on the Adreno 740, gamepad input from
+  the Thor's controller, and storage access to the user's game files.
+- In-game options menu, opened by pressing **Start + Select together**:
+  - FPS options: frame limit (30 / 60 / uncapped) and vsync. Uses `gpu.frame_limit` and
+    `gpu.vsync`.
+  - Render resolution: internal resolution scale. Uses `gpu.resolution_scale_x/y`;
+    these need a restart, so the menu says so.
+  - Button binding: remap every pad button. ReXGlue bindings are settings.
+  - Settings persist in the app's own config file.
+  - Built on ReXGlue's settings overlay (ImGui), styled for a handheld, fully
+    controller-driven.
+  - The combo is caught before the game sees it, so the game doesn't also get Start
+    or Select.
+- Device testing follows the Thor rule: one app over adb, everything in that app's own
+  folder, test builds and logs removed afterwards.
+- Goal: the title screen and menu run on the Thor, and the Start+Select menu works.
 
 **M5 — Audio, video and saves**
 - FMOD/XMA decode, WMV cutscenes and save data.
@@ -118,6 +160,8 @@ Each milestone is reviewed before the next one starts.
 **M6 — Polish**
 - Full playthrough, 60 fps or higher, resolution scaling, Thor dual-screen extras
   (optional), and a release build.
+- Finish the Start+Select menu: presets for the Thor, per-option descriptions, and a
+  "restore defaults" option.
 
 ## Rules
 

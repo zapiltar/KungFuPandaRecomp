@@ -4,9 +4,10 @@ An unofficial static recompilation of **DreamWorks Kung Fu Panda** (Xbox 360, 20
 to native Android arm64. The primary target is the **AYN Thor Pro** (Snapdragon 8 Gen 2,
 Adreno 740, Android 13, Vulkan).
 
-> **Status: M2 done.** The recompiled game boots headless on PC. It runs its main loop,
-> plays the logo movies, loads the front end and sits in the title-screen attract loop.
-> Nothing is drawn yet: that is M3. See [docs/PLAN.md](docs/PLAN.md).
+> **Status: M3 done.** On PC, built on the [ReXGlue SDK](https://github.com/rexglue/rexglue-sdk),
+> the game renders through Vulkan: the logo movies, the title screen ("Press START button")
+> and the attract loop. Next is M4: the Android build for the AYN Thor, with a Start+Select
+> options menu (FPS, render resolution, button binding). See [docs/PLAN.md](docs/PLAN.md).
 
 ## You need your own game
 
@@ -55,7 +56,34 @@ build/xenonrecomp/XenonRecomp/XenonRecomp config/kfp.toml thirdparty/XenonRecomp
 tools/compile_ppc.sh x64                           # or: NDK_BIN=... tools/compile_ppc.sh arm64
 ```
 
-## Running headless (PC, M2)
+## Building and running on PC with ReXGlue (M3)
+
+You need the whole disc extracted to `game/`, Visual Studio Build Tools (MSVC + Windows
+SDK) and an llvm-mingw clang 22 or later. `tools/vsenv.bat` sets up the environment; edit
+`KFP_VS` / `KFP_LLVM` at its top, or set them, if your paths differ.
+
+```bat
+git submodule update --init --recursive thirdparty/rexglue-sdk
+tools\vsenv.bat call tools\rexsdk_configure.bat
+tools\vsenv.bat call tools\rexsdk_build.bat Release rexglue
+thirdparty\rexglue-sdk\out\win-amd64\Release\rexglue.exe codegen kfp_manifest.toml
+tools\vsenv.bat call tools\kfp_build.bat
+```
+
+`kfp_build.bat` applies `patches/rexglue-sdk/*.patch` to the SDK, configures the
+`win-amd64-llvm-mingw` preset once, and builds
+`out/build/win-amd64-llvm-mingw/RelWithDebInfo/kfp.exe`. Run it with
+`--title.game_root=<path to game>`, or use `tools/run_kfp.ps1`, which:
+- opens a 1280x720 window that never takes focus, so it never grabs your mouse or
+  keyboard, and is muted while unfocused;
+- saves screenshots of that window only, with `build\wincap.exe` (`tools/wincap`,
+  Windows Graphics Capture);
+- with `-SampleAt N`, samples every thread's stack with `build\stacksample.exe`
+  (`tools/stacksample`).
+
+Logs, saves and caches go to `build/kfprun`.
+
+## Running headless (PC, M2, kept as reference)
 
 The runtime needs the whole disc extracted to `game/`, plus the decrypted image:
 

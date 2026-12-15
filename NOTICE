@@ -10,4 +10,10 @@ Kung Fu Panda Recompiled includes code from these projects:
   patches in patches/xenonrecomp. Its bundled fmt (MIT) and xxHash (BSD-2-Clause)
   headers are used by the runtime.
 
+- ReXGlue SDK (https://github.com/rexglue/rexglue-sdk), BSD-3-Clause, Copyright (c) 2026
+  Tom Clay, with portions from Xenia (Copyright (c) 2022 Ben Vanik and Xenia project
+  contributors). A submodule at thirdparty/rexglue-sdk, with the patches in
+  patches/rexglue-sdk. The `rexglue` command-line tool alone is GPL-2.0-or-later (it
+  includes the GNU binutils PowerPC disassembler); the game build does not link it.
+
 No part of DreamWorks Kung Fu Panda is included. You need your own copy of the game.

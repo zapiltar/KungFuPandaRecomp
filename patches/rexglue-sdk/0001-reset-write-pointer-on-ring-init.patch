@@ -1,0 +1,31 @@
+diff --git a/src/gpu/xenos/command_processor.cpp b/src/gpu/xenos/command_processor.cpp
+index f37f346f..fb81be4b 100644
+--- a/src/gpu/xenos/command_processor.cpp
++++ b/src/gpu/xenos/command_processor.cpp
+@@ -333,6 +333,10 @@ void CommandProcessor::WorkerThreadMain() {
+     RunPendingFns();
+ 
+     u32 write_ptr_index = write_ptr_index_.load();
++    if (HasPendingFns()) {
++      // A ring reset queued before this write pointer must run first.
++      continue;
++    }
+     if (write_ptr_index == 0xBAADF00D || read_ptr_index_ == write_ptr_index) {
+       REX_PROFILE_SCOPE_TEXT("gpu", "rex::gpu::CommandProcessor::Stall");
+ #ifdef REXGLUE_ENABLE_PERF_COUNTERS
+@@ -377,7 +381,15 @@ bool CommandProcessor::SetupContext() {
+ void CommandProcessor::ShutdownContext() {}
+ 
+ void CommandProcessor::InitializeRingBuffer(u32 ptr, u32 size_log2) {
++  // Initializing the ring resets both ring pointers, as on the console. The write index of the
++  // old ring must not be applied to the new one: a title that initializes the ring a second
++  // time (Kung Fu Panda does) would otherwise have the new ring executed from the old write
++  // index, wrapping through the whole buffer. 0xBAADF00D stalls the worker until the reset
++  // below has run; a write pointer the title writes after this call replaces it.
++  write_ptr_index_ = 0xBAADF00D;
+   CallInThreadNoWait([this, ptr, size_log2]() {
++    u32 stalled = 0xBAADF00D;
++    write_ptr_index_.compare_exchange_strong(stalled, 0);
+     read_ptr_index_ = 0;
+     read_ptr_published_ = 0;
+     primary_buffer_ptr_ = ptr;
