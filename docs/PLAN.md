@@ -53,7 +53,10 @@ Each milestone is reviewed before the next one starts.
   leaf functions without `.pdata` entries, where XenonRecomp's analyser stops at
   `bctr`.
 - `config/kfp_switch_tables.toml` holds the 493 jump tables XenonAnalyse found, plus 2
-  added by hand (u16 offset tables at `823D6168` and `824F0490`).
+  added by hand (u16 offset tables at `823D6168` and `824F0490`). In M2, 92 more
+  absolute tables were added from `tools/find_missed_switches.py`. These are tables
+  whose bound check the compiler hoisted, or that are reached from another block.
+  Without them a `switch` became a call to an unknown address.
 - Result: 139 C++ files, about 35k functions. The recompiler log is clean apart from
   177 data words at the end of `.text` (`828DEC68`–`828DEF44`). Everything compiles
   with no errors for x64 (clang 23) and for Android arm64 (NDK 30).
@@ -62,11 +65,39 @@ Each milestone is reviewed before the next one starts.
 - Not done yet: the new ops are untested at runtime. Check them against Xenia/real
   hardware semantics in M2.
 
-**M2 — Boot on PC (headless)**
-- Minimal kernel/XAM: memory, threads, events, file I/O mapped to the user's extracted
-  disc, and the import thunks.
-- Goal: reaches the main loop and logs its first file reads and D3D calls.
-  No rendering yet.
+**M2 — Boot on PC (headless) (done 2026-12-15)**
+- The runtime is in `runtime/`. The kernel/XAM layer is vendored from UnleashedRecomp
+  (GPL-3.0, see NOTICE), trimmed and extended:
+  - one wait engine for events, semaphores, mutants and threads, with real and absolute
+    timeouts and wait-any/wait-all;
+  - NT file I/O over the extracted disc (case-insensitive index; `game:`/`d:` map to
+    the disc and every other drive to `user/`);
+  - a virtual-memory allocator;
+  - `sprintf`/`vsprintf`/`_vsnprintf` with Xbox varargs;
+  - a null XAudio driver that runs the game's mixer callback at 48 kHz;
+  - XMA context stubs;
+  - `RtlTimeToTimeFields` and `RtlNtStatusToDosError`.
+- `kfp/video_headless.cpp` is a fake GPU. It drains the PM4 ring buffer, follows
+  indirect buffers and performs the fence writes. Those are `EVENT_WRITE_SHD` with the
+  address's endian bits, plus the scratch-register write-back, which is always
+  big-endian and is D3D's interrupt mailbox. It also raises command-buffer and 60 Hz
+  vblank interrupts.
+- The loader copies the decrypted image to `0x82000000`, points the IAT slots at
+  their thunks and gives the 10 kernel variables runtime memory. `KeTimeStampBundle`
+  ticks every 1 ms.
+- Result: the game boots, plays the Luxoflux, DreamWorks and Activision movies, loads
+  the UI, HUD and front-end level, and loops in the title-screen attract movie. In a
+  60 s run that is about 6,000 frames, 600k draw calls and 77 files, with no crash.
+- Fixed along the way:
+  - o1heap is pinned to v2: v3's `__builtin_clzl` is 32-bit on Windows, and heap.cpp
+    relies on v2's header layout.
+  - Closing the handle of a running thread no longer joins that thread.
+  - Pseudo-handles are no longer treated as kernel objects.
+- Still open:
+  - The guest runs uncapped at about 100 fps: `VdSwap` doesn't wait for vblank. This
+    belongs to M3's presentation work.
+  - `XMsgStartIORequestEx` is still a stub.
+  - The new VMX ops are still unverified against hardware.
 
 **M3 — Graphics**
 - Translate the shaders offline (XenosRecomp or a SPIR-V path) and build a Vulkan

@@ -4,8 +4,9 @@ An unofficial static recompilation of **DreamWorks Kung Fu Panda** (Xbox 360, 20
 to native Android arm64. The primary target is the **AYN Thor Pro** (Snapdragon 8 Gen 2,
 Adreno 740, Android 13, Vulkan).
 
-> **Status: M1 done.** The game's code recompiles to C++ that builds for x64 and Android
-> arm64. Nothing runs yet. See [docs/PLAN.md](docs/PLAN.md).
+> **Status: M2 done.** The recompiled game boots headless on PC. It runs its main loop,
+> plays the logo movies, loads the front end and sits in the title-screen attract loop.
+> Nothing is drawn yet: that is M3. See [docs/PLAN.md](docs/PLAN.md).
 
 ## You need your own game
 
@@ -54,11 +55,31 @@ build/xenonrecomp/XenonRecomp/XenonRecomp config/kfp.toml thirdparty/XenonRecomp
 tools/compile_ppc.sh x64                           # or: NDK_BIN=... tools/compile_ppc.sh arm64
 ```
 
+## Running headless (PC, M2)
+
+The runtime needs the whole disc extracted to `game/`, plus the decrypted image:
+
+```sh
+python tools/xiso.py extract "Kung Fu Panda.iso" game
+build/xexscan game/default.xex --dump game/default.image.bin
+tools/build_runtime.sh                              # -> build/kfp_headless.exe
+build/kfp_headless.exe --seconds 60                 # log: build/kfp_headless.log
+```
+
+Every second it logs a heartbeat: files opened, `VdSwap` count (frames), audio frames,
+and the fake GPU's packet, draw and interrupt counters. When the time limit is reached it
+dumps the guest threads: each thread's wait state, its guest LR and the callers found by
+walking the guest stack. A crash prints `exe+0x...`, which `tools/symbolize.sh`
+resolves. Set `KFP_PM4_TRACE=1` to log the first 4,000 GPU command packets.
+
 Other tools:
 - `tools/xexscan`: decrypts the XEX and finds the register save/restore helpers. It can
   also dump the decrypted image.
 - `tools/fix_switch_funcs.py`: rebuilds the explicit function bounds in
   `config/kfp.toml` from a recompiler log.
+- `tools/find_missed_switches.py`: finds absolute jump tables that XenonAnalyse missed
+  (hoisted bound checks, tables reached from another block). It prints `[[switch]]`
+  entries for `config/kfp_switch_tables.toml`.
 
 ## Licence
 

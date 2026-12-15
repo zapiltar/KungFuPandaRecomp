@@ -1,0 +1,13 @@
+Kung Fu Panda Recompiled includes code from these projects:
+
+- UnleashedRecomp (https://github.com/hedge-dev/UnleashedRecomp), GPL-3.0.
+  runtime/kernel/*, runtime/cpu/*, runtime/mutex.h, runtime/framework.h and parts of
+  runtime/stdafx.h are adapted from it. Our changes: the wait engine, file I/O, virtual
+  memory, Vd*/audio replacements and the removal of all Sonic-specific hooks.
+- o1heap (https://github.com/pavel-kirienko/o1heap), MIT, Copyright (c) 2020 Pavel
+  Kirienko. thirdparty/o1heap holds the v2 copy that UnleashedRecomp vendors.
+- XenonRecomp (https://github.com/hedge-dev/XenonRecomp), MIT, as a submodule with the
+  patches in patches/xenonrecomp. Its bundled fmt (MIT) and xxHash (BSD-2-Clause)
+  headers are used by the runtime.
+
+No part of DreamWorks Kung Fu Panda is included. You need your own copy of the game.
