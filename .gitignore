@@ -1,0 +1,36 @@
+# Game data: never commit anything from the player's disc
+*.iso
+*.xex
+*.xexp
+*.xcp
+*.god
+game/
+dump/
+extracted/
+
+# Recompiler output (derived from the game's code)
+generated/
+ppc/
+shaders/out/
+*.spv
+
+# Build output
+build/
+out/
+.cxx/
+.gradle/
+android/app/build/
+android/local.properties
+*.apk
+*.aab
+*.so
+*.o
+*.obj
+
+# Python / editors
+__pycache__/
+*.pyc
+.vs/
+.vscode/
+.idea/
+*.log
