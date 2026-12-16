@@ -78,6 +78,8 @@ def main():
                          "test builds only, never publish)")
     ap.add_argument("--toolchain", type=Path, default=ROOT / "build/toolchain/package/toolchain.properties",
                     help="toolchain.properties written by tools/toolchain/package.py")
+    ap.add_argument("--no-bundled-toolchain", action="store_true",
+                    help="leave the compiler out of the APK (the app downloads it instead)")
     ap.add_argument("--debuggable", action="store_true",
                     help="mark the APK debuggable (test builds only: lets adb run-as reach its folder)")
     ap.add_argument("--exclude", action="append", default=[],
@@ -110,6 +112,15 @@ def main():
     make_kit(assets / "kit.zip")
     if args.toolchain.exists():
         shutil.copy(args.toolchain, assets / "toolchain.properties")
+        # The compiler itself goes in the APK too (aapt2 stores .zip files uncompressed), so
+        # the app needs no download; the app falls back to the url only without it.
+        version = next(l.split("=", 1)[1].strip() for l in args.toolchain.read_text().splitlines()
+                       if l.startswith("version="))
+        bundled = args.toolchain.parent / f"kfp-toolchain-{version}.zip"
+        if bundled.exists() and not args.no_bundled_toolchain:
+            shutil.copy(bundled, assets / "toolchain.zip")
+        elif not args.no_bundled_toolchain:
+            print(f"warning: {bundled} missing; the APK must download the compiler")
     else:
         print(f"warning: {args.toolchain} missing; the APK cannot build the game on the device")
 

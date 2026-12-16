@@ -116,7 +116,15 @@ final class GameBuilder {
         return p;
     }
 
-    /** Downloads and unpacks the toolchain when it is missing or of another version. */
+    private boolean hasBundledToolchain() {
+        try (InputStream in = mContext.getAssets().open("toolchain.zip")) {
+            return true;
+        } catch (IOException e) {
+            return false;
+        }
+    }
+
+    /** Unpacks the toolchain (bundled in the APK, or downloaded) when missing or outdated. */
     void ensureToolchain(String urlOverride) throws IOException {
         Properties info = toolchainInfo();
         String version = info.getProperty("version");
@@ -125,6 +133,13 @@ final class GameBuilder {
             return;
         }
         deleteTree(mToolchain);
+        if (urlOverride == null && hasBundledToolchain()) {
+            // The APK carries the compiler: unpack it straight from there.
+            unzip(mContext.getAssets().open("toolchain.zip"), mToolchain, "Unpacking the compiler");
+            new File(mToolchain, "bin/llvm").setExecutable(true, true);
+            writeText(stamp, version);
+            return;
+        }
         String url = urlOverride != null ? urlOverride : info.getProperty("url");
         File zip = new File(mFiles, "toolchain.zip.part");
         download(url, zip, Long.parseLong(info.getProperty("size", "0")));
