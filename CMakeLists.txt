@@ -26,7 +26,7 @@ endif ()
 rexglue_project(kfp OUTPUT_DIR generated/default)
 
 # Host sources. src/main.cpp stays on the executable.
-set(KFP_HOST_SOURCES src/kfp_hooks.cpp src/kfp_menu.cpp)
+set(KFP_HOST_SOURCES src/kfp_hooks.cpp src/kfp_menu.cpp src/kfp_native.cpp)
 
 # OBJECT and never STATIC, an archive drops the REX_EXPORT symbols.
 add_library(kfp_common OBJECT ${KFP_HOST_SOURCES})

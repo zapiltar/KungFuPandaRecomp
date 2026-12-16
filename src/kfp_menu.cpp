@@ -15,6 +15,8 @@
 #include <chrono>
 #include <cstdlib>
 #include <atomic>
+
+#include <rex/kfp_tuning.h>
 #include <cstdio>
 #include <filesystem>
 #include <format>
@@ -95,6 +97,9 @@ class MenuSettings final : public rex::SettingOwner {
   REX_SETTING(bool, show_fps, false, "Show the game's frame rate in a corner of the screen");
   REX_SETTING(bool, skip_logos, false,
               "Skip the logo movies and the copyright screen when the game starts");
+  REX_SETTING(i32, render_scale, 100,
+              "The game's own render size in percent of 1280x720; the picture is upscaled to the "
+              "screen", rex::Range{50, 100}, rex::kRequiresRestart);
   REX_SETTING(i32, shadow_map_size, 1024,
               "Shadow map width and height in pixels (the game's is 1024)", rex::Range{256, 4096});
   REX_SETTING(bool, smooth_frames, true,
@@ -102,6 +107,8 @@ class MenuSettings final : public rex::SettingOwner {
   REX_SETTING(i32, shadow_distance, 100,
               "Shadow distance in percent of the game's (60 units unless a level sets its own)",
               rex::Range{25, 200});
+  REX_SETTING(i32, grass_density, 100,
+              "Grass drawn, in percent of the game's; less grass is faster", rex::Range{25, 100});
   REX_SETTING(i32, reflection_size, 384,
               "Water reflection width and height in pixels (the game's is 384)", rex::Range{128, 1024});
   REX_SETTING(std::string, button_map, "",
@@ -442,7 +449,7 @@ class MenuDialog final : public rex::ui::DialogBase {
     int count;
     bool restart;
   };
-  static constexpr std::array<Choice, 14> kChoices = {{
+  static constexpr std::array<Choice, 16> kChoices = {{
       {"Aspect ratio", "The game is 16:9, like the Thor's screen.", "gpu.xenos.present_letterbox",
        nullptr, {"true", "false"}, {"Original", "Stretch to screen"}, 2, false},
       {"Frame rate limit", nullptr, "gpu.frame_limit", nullptr, {"30", "60", "120", "0"},
@@ -472,6 +479,11 @@ class MenuDialog final : public rex::ui::DialogBase {
        nullptr, {"50", "75", "100", "150"}, {"50%", "75%", "100% (original)", "150%"}, 4, true},
       {"Water reflections", "The reflections in water.", "kfp.reflection_size", nullptr,
        {"192", "256", "384"}, {"192", "256", "384 (original)"}, 3, true},
+      {"Render resolution", "The game draws at this size and is upscaled to the screen.",
+       "kfp.render_scale", nullptr, {"50", "75", "100"},
+       {"640x360 (0.5x)", "960x540 (0.75x)", "1280x720 (original)"}, 3, true},
+      {"Grass density", "Less grass is faster, about 2 ms at 50%, 3 ms at 25%.", "kfp.grass_density", nullptr,
+       {"25", "50", "75", "100"}, {"25%", "50%", "75%", "100% (original)"}, 4, false},
   }};
 
   enum class Kind { kSection, kNote, kChoice, kAction, kBinding };
@@ -512,6 +524,7 @@ class MenuDialog final : public rex::ui::DialogBase {
         rows_.push_back({Kind::kSection, "Display", 0});
         rows_.push_back({Kind::kChoice, nullptr, 0});
         rows_.push_back({Kind::kChoice, nullptr, 1});
+        // Choice 14 (render resolution) is not shown until the menus scale with it.
         rows_.push_back({Kind::kChoice, nullptr, 2});
         rows_.push_back({Kind::kChoice, nullptr, 10});
         rows_.push_back({Kind::kChoice, nullptr, 11});
@@ -521,6 +534,7 @@ class MenuDialog final : public rex::ui::DialogBase {
         rows_.push_back({Kind::kChoice, nullptr, 9});
         rows_.push_back({Kind::kChoice, nullptr, 12});
         rows_.push_back({Kind::kChoice, nullptr, 13});
+        rows_.push_back({Kind::kChoice, nullptr, 15});
         rows_.push_back({Kind::kChoice, nullptr, 8});
         if (restart_needed_) {
           rows_.push_back({Kind::kNote, "Some changes apply the next time the game starts.", 0});
@@ -930,6 +944,7 @@ rex::Result<void> RegisterMenuSettings(rex::ISettingsRegistry& settings) {
 }
 
 i32 ShadowMapSize() { return Settings().shadow_map_size.Get(); }
+i32 RenderScalePercent() { return Settings().render_scale.Get(); }
 i32 ReflectionSize() { return Settings().reflection_size.Get(); }
 i32 ShadowDistancePercent() { return Settings().shadow_distance.Get(); }
 double FrameLimitForPacing() {
@@ -941,12 +956,16 @@ double FrameLimitForPacing() {
     paced = smooth;
     SetSetting("gpu.title_paces_frames", smooth ? "true" : "false");
   }
+  // The grass density is read by the renderer at each grass draw and can change during play.
+  rex::kfp_grass_density.store(Settings().grass_density.Get(),
+                                            std::memory_order_relaxed);
   return smooth ? std::strtod(SettingText("gpu.frame_limit").c_str(), nullptr) : 0.0;
 }
 
 rex::Result<void> InstallMenu() {
   // The game moves on when a logo movie is missing, so hiding the files skips them.
   rex::kernel::xboxkrnl::SetFileOpenFilter(Settings().skip_logos.Get() ? &IsBootLogo : nullptr);
+  rex::kernel::xboxkrnl::SetFrontBufferScale(static_cast<u32>(Settings().render_scale.Get()));
   {
     std::lock_guard lock(State().mutex);
     State().map.Parse(Settings().button_map.Get());

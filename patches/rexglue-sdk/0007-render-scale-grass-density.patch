@@ -1,0 +1,129 @@
+diff --git a/include/rex/kernel/xboxkrnl.h b/include/rex/kernel/xboxkrnl.h
+index f515a467..8d78c9e4 100644
+--- a/include/rex/kernel/xboxkrnl.h
++++ b/include/rex/kernel/xboxkrnl.h
+@@ -195,4 +195,10 @@ using FileOpenFilter = bool (*)(std::string_view path);
+ /** Sets the file open filter, or clears it with nullptr. */
+ REX_KERNEL_API void SetFileOpenFilter(FileOpenFilter filter);
+ 
++/**
++ * Makes the front buffer the kernel reports (VdGetCurrentDisplayInformation) a percentage of the
++ * display mode, for a title drawn at a lower resolution and upscaled when presented.
++ */
++REX_KERNEL_API void SetFrontBufferScale(u32 percent);
++
+ }  // namespace rex::kernel::xboxkrnl
+diff --git a/include/rex/kfp_tuning.h b/include/rex/kfp_tuning.h
+new file mode 100644
+index 00000000..48dfc8cc
+--- /dev/null
++++ b/include/rex/kfp_tuning.h
+@@ -0,0 +1,15 @@
++/**
++ * Kung Fu Panda port: renderer tuning values the game side sets and the renderer reads.
++ */
++#pragma once
++
++#include <atomic>
++
++#include <rex/platform.h>
++
++namespace rex {
++
++/** Percentage of the grass the renderer draws (kfp.grass_density), 25 to 100. */
++REX_API extern std::atomic<int> kfp_grass_density;
++
++}  // namespace rex
+diff --git a/src/base/clock.cpp b/src/base/clock.cpp
+index 26064853..9f78109a 100644
+--- a/src/base/clock.cpp
++++ b/src/base/clock.cpp
+@@ -376,3 +376,10 @@ void Clock::ScaleGuestDurationTimeval(i32* tv_sec, i32* tv_usec) {
+ }
+ 
+ }  // namespace rex
++
++// KFP: renderer tuning values, declared in rex/kfp_tuning.h. They live in the base library because
++// both the game and the GPU library link it.
++#include <rex/kfp_tuning.h>
++namespace rex {
++std::atomic<int> kfp_grass_density{100};
++}  // namespace rex
+diff --git a/src/gpu/xenos/vulkan/command_processor.cpp b/src/gpu/xenos/vulkan/command_processor.cpp
+index 7260d096..901e4b83 100644
+--- a/src/gpu/xenos/vulkan/command_processor.cpp
++++ b/src/gpu/xenos/vulkan/command_processor.cpp
+@@ -9,6 +9,7 @@
+  * @modified    Tom Clay, 2026 - Adapted for ReXGlue runtime
+  */
+ 
++#include <rex/kfp_tuning.h>
+ #include <algorithm>
+ #include <array>
+ #include <bit>
+@@ -3507,6 +3508,29 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, u32 index
+     }
+     draw_state::AddMemExportRanges(regs, *pixel_shader, memexport_ranges_);
+   }
++  // KFP: grass density. The grass material (vertex shader C6C15B4E607AB3AE) draws one patch of
++  // clumps per draw, placed by the patch frame in c60, c66 and c72. Whole patches are dropped,
++  // chosen by a hash of that frame, so the same patches stay hidden from frame to frame (99.7% at
++  // the test spot). Dropping patches saved more than drawing part of each patch.
++  if (vertex_shader->GetUcodeDataHash() == 0xC6C15B4E607AB3AEull) {
++    const int keep = rex::kfp_grass_density.load(std::memory_order_relaxed);
++    if (keep < 100) {
++      u32 key = 2166136261u;
++      for (u32 c : {60u, 66u, 72u}) {
++        for (u32 i = 0; i < 4; ++i) {
++          key = (key ^ regs.values[std::to_underlying(xenos::Register::SHADER_CONSTANT_000_X) +
++                                   c * 4 + i]) *
++                16777619u;
++        }
++      }
++      key ^= key >> 16;
++      key *= 0x85EBCA6Bu;
++      key ^= key >> 13;
++      if (int(key % 100u) >= keep) {
++        return true;
++      }
++    }
++  }
+   xenos::reg::RB_DEPTHCONTROL normalized_depth_control =
+       draw_state::GetNormalizedDepthControl(regs);
+ 
+diff --git a/src/kernel/xboxkrnl/xboxkrnl_video.cpp b/src/kernel/xboxkrnl/xboxkrnl_video.cpp
+index a8dcc2f5..f4fa85d5 100644
+--- a/src/kernel/xboxkrnl/xboxkrnl_video.cpp
++++ b/src/kernel/xboxkrnl/xboxkrnl_video.cpp
+@@ -141,15 +141,26 @@ struct X_DISPLAY_INFO {
+ };
+ REX_STATIC_ASSERT_SIZE(X_DISPLAY_INFO, 0x58);
+ 
++static std::atomic<u32> front_buffer_percent{100};
++
++void SetFrontBufferScale(u32 percent) {
++  front_buffer_percent = std::clamp<u32>(percent, 25, 100);
++}
++
+ void VdGetCurrentDisplayInformation_entry(GuestPtrT<X_DISPLAY_INFO> display_info) {
+   X_VIDEO_MODE mode;
+   VdQueryVideoMode(&mode);
+   display_info.Zero();
+-  display_info->front_buffer_width = static_cast<u16>(mode.display_width);
+-  display_info->front_buffer_height = static_cast<u16>(mode.display_height);
+-
+-  display_info->scaler_parameters.scaler_source_rect.x2 = mode.display_width;
+-  display_info->scaler_parameters.scaler_source_rect.y2 = mode.display_height;
++  // Multiples of 8, the tile size of the Xbox 360's render targets.
++  const u32 percent = front_buffer_percent;
++  auto front = [percent](u32 v) {
++    return percent >= 100 ? v : std::max<u32>(8, (v * percent / 100 + 4) / 8 * 8);
++  };
++  display_info->front_buffer_width = static_cast<u16>(front(mode.display_width));
++  display_info->front_buffer_height = static_cast<u16>(front(mode.display_height));
++
++  display_info->scaler_parameters.scaler_source_rect.x2 = front(mode.display_width);
++  display_info->scaler_parameters.scaler_source_rect.y2 = front(mode.display_height);
+   display_info->scaler_parameters.scaled_output_width = mode.display_width;
+   display_info->scaler_parameters.scaled_output_height = mode.display_height;
+   display_info->scaler_parameters.horizontal_filter_type = 1;

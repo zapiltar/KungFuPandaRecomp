@@ -18,6 +18,8 @@ namespace kfp {
 int ShadowMapSize();
 int ReflectionSize();
 int ShadowDistancePercent();
+/** The game's render size in percent of 1280x720 (kfp.render_scale). */
+int RenderScalePercent();
 /** gpu.frame_limit when kfp.smooth_frames is on, else 0 (the game is not held). */
 double FrameLimitForPacing();
 

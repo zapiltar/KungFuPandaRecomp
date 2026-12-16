@@ -895,6 +895,12 @@ public class SetupActivity extends Activity {
                 new String[] {"50%", "75%", "100% (original)", "150%"},
                 () -> indexOf(distances, (int) mConfig.getDouble("kfp.shadow_distance", 100), 2),
                 i -> mConfig.setRaw("kfp.shadow_distance", Integer.toString(distances[i]))));
+        final int[] grass = {25, 50, 75, 100};
+        quality.addView(choiceRow("Grass density",
+                "Less grass is faster, about 2 ms at 50% and 3 ms at 25%. Can also be changed during play.",
+                new String[] {"25%", "50%", "75%", "100% (original)"},
+                () -> indexOf(grass, (int) mConfig.getDouble("kfp.grass_density", 100), 3),
+                i -> mConfig.setRaw("kfp.grass_density", Integer.toString(grass[i]))));
         final int[] reflections = {192, 256, 384};
         quality.addView(choiceRow("Water reflections",
                 "Lower is blurrier and saves GPU power, about 4 ms at 192.",
