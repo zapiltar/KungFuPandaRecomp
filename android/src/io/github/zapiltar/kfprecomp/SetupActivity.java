@@ -376,6 +376,11 @@ public class SetupActivity extends Activity {
                 new String[] {"Off", "On"},
                 () -> mConfig.getBool("kfp.boot_to_game", false) ? 1 : 0,
                 i -> mConfig.setRaw("kfp.boot_to_game", i == 1 ? "true" : "false")));
+        startup.addView(choiceRow("Skip boot logos",
+                "Leaves out the studio logos and the copyright screen when the game starts.",
+                new String[] {"Off", "On"},
+                () -> mConfig.getBool("kfp.skip_logos", false) ? 1 : 0,
+                i -> mConfig.setRaw("kfp.skip_logos", i == 1 ? "true" : "false")));
         col.addView(startup, gap(14));
 
         TextView foot = text("Start + Select during play opens the options menu.", 13, TEXT_FAINT, false);

@@ -203,6 +203,13 @@ final class GameBuilder {
                 throw new IOException("default.xex is not on the disc image");
             }
             reader.extract(xex, new File(game, "default.xex"));
+
+            // The shaders the game is known to use, from this disc, so the game compiles them
+            // while it starts instead of stalling on each new effect.
+            mListener.onProgress("Preparing shaders", 0, 0);
+            int shaders = ShaderPrep.prepare(mContext, ch);
+            mLog.append(shaders < 0 ? "shaders: this disc does not match the recipe\n"
+                    : "shaders: added " + shaders + "\n");
         }
 
         mListener.onProgress("Unpacking the SDK", 0, 0);

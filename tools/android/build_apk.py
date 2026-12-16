@@ -110,6 +110,8 @@ def main():
     assets = work / "assets"
     assets.mkdir()
     make_kit(assets / "kit.zip")
+    # Where the app finds each shader on the disc (tools/shader_recipe.py); no shader code.
+    shutil.copy(ROOT / "android" / "assets" / "shader_recipe.bin", assets / "shader_recipe.bin")
     if args.toolchain.exists():
         shutil.copy(args.toolchain, assets / "toolchain.properties")
         # The compiler itself goes in the APK too (aapt2 stores .zip files uncompressed), so

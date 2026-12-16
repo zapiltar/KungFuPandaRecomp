@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cctype>
 #include <cfloat>
 #include <chrono>
 #include <cstdlib>
@@ -29,6 +30,7 @@
 #include <rex/logging/log_category.h>
 #include <rex/hid/input_system.h>
 #include <rex/hid/pad.h>
+#include <rex/kernel/xboxkrnl.h>
 #include <rex/path_settings.h>
 #include <rex/setting.h>
 #include <rex/settings_registry.h>
@@ -91,6 +93,8 @@ class MenuSettings final : public rex::SettingOwner {
   REX_SETTING(bool, boot_to_game, false,
               "Opening the app starts the game at once when it is built (the app reads this)");
   REX_SETTING(bool, show_fps, false, "Show the game's frame rate in a corner of the screen");
+  REX_SETTING(bool, skip_logos, false,
+              "Skip the logo movies and the copyright screen when the game starts");
   REX_SETTING(std::string, button_map, "",
               "Controller buttons remapped, as physical=game pairs separated by commas, "
               "such as a=b,b=a. Button names: a b x y lb rb ls rs up down left right start back");
@@ -429,7 +433,7 @@ class MenuDialog final : public rex::ui::DialogBase {
     int count;
     bool restart;
   };
-  static constexpr std::array<Choice, 7> kChoices = {{
+  static constexpr std::array<Choice, 8> kChoices = {{
       {"Aspect ratio", "The game is 16:9, like the Thor's screen.", "gpu.xenos.present_letterbox",
        nullptr, {"true", "false"}, {"Original", "Stretch to screen"}, 2, false},
       {"Frame rate limit", nullptr, "gpu.frame_limit", nullptr, {"30", "60", "120", "0"},
@@ -445,6 +449,8 @@ class MenuDialog final : public rex::ui::DialogBase {
        "kfp.boot_to_game", nullptr, {"false", "true"}, {"Off", "On"}, 2, false},
       {"Frame rate counter", "The game's frames per second, in the top-left corner.",
        "kfp.show_fps", nullptr, {"false", "true"}, {"Off", "On"}, 2, false},
+      {"Skip boot logos", "Applies the next time the game starts.", "kfp.skip_logos", nullptr,
+       {"false", "true"}, {"Off", "On"}, 2, false},
   }};
 
   enum class Kind { kSection, kNote, kChoice, kAction, kBinding };
@@ -466,6 +472,7 @@ class MenuDialog final : public rex::ui::DialogBase {
         rows_.push_back({Kind::kAction,
                          quit_armed_ ? "Quit game: press A again to quit" : "Quit game", kQuit});
         rows_.push_back({Kind::kChoice, nullptr, 5});
+        rows_.push_back({Kind::kChoice, nullptr, 7});
         break;
       case kTabControls:
         rows_.push_back({Kind::kSection, "Button bindings", 0});
@@ -870,11 +877,34 @@ std::unique_ptr<rex::ui::IDialog> CreateMenu(rex::ui::IUISystem&) {
 
 }  // namespace
 
+/** True for the studio logo movies and the copyright screen the game shows at start. */
+static bool IsBootLogo(std::string_view path) {
+  static constexpr std::string_view kLogos[] = {"movies\\atvi.wmv", "movies\\dw.wmv",
+                                                "movies\\luxo_logo.wmv", "ui\\legalscreen.gfx"};
+  for (std::string_view logo : kLogos) {
+    if (path.size() < logo.size() + 1) {
+      continue;
+    }
+    std::string_view tail = path.substr(path.size() - logo.size());
+    char before = path[path.size() - logo.size() - 1];
+    if ((before == '\\' || before == '/' || before == ':') &&
+        std::equal(tail.begin(), tail.end(), logo.begin(), logo.end(), [](char a, char b) {
+          a = a == '/' ? '\\' : static_cast<char>(std::tolower(static_cast<unsigned char>(a)));
+          return a == b;
+        })) {
+      return true;
+    }
+  }
+  return false;
+}
+
 rex::Result<void> RegisterMenuSettings(rex::ISettingsRegistry& settings) {
   return settings.Register(Settings());
 }
 
 rex::Result<void> InstallMenu() {
+  // The game moves on when a logo movie is missing, so hiding the files skips them.
+  rex::kernel::xboxkrnl::SetFileOpenFilter(Settings().skip_logos.Get() ? &IsBootLogo : nullptr);
   {
     std::lock_guard lock(State().mutex);
     State().map.Parse(Settings().button_map.Get());

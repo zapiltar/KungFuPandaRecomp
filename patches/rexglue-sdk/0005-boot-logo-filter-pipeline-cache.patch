@@ -1,0 +1,340 @@
+diff --git a/include/rex/kernel/xboxkrnl.h b/include/rex/kernel/xboxkrnl.h
+index 08168a80..f515a467 100644
+--- a/include/rex/kernel/xboxkrnl.h
++++ b/include/rex/kernel/xboxkrnl.h
+@@ -18,6 +18,7 @@
+ #pragma once
+ 
+ #include <cstring>
++#include <string_view>
+ 
+ #include <rex/platform.h>
+ #include <rex/types.h>
+@@ -185,4 +186,13 @@ namespace rex::kernel::xboxkrnl {
+  */
+ REX_KERNEL_API void VdQueryVideoMode(kernel::X_VIDEO_MODE* video_mode);
+ 
++/**
++ * Sees the path of every file the title opens. Returning true makes that open fail as not
++ * found, as if the file were missing from the disc. None is set by default.
++ */
++using FileOpenFilter = bool (*)(std::string_view path);
++
++/** Sets the file open filter, or clears it with nullptr. */
++REX_KERNEL_API void SetFileOpenFilter(FileOpenFilter filter);
++
+ }  // namespace rex::kernel::xboxkrnl
+diff --git a/src/gpu/xenos/host/vulkan/functions/device_1_0.inc b/src/gpu/xenos/host/vulkan/functions/device_1_0.inc
+index f9a7ef1a..d588042d 100644
+--- a/src/gpu/xenos/host/vulkan/functions/device_1_0.inc
++++ b/src/gpu/xenos/host/vulkan/functions/device_1_0.inc
+@@ -53,6 +53,7 @@ REX_VK_FUNCTION(vkCreateFramebuffer)
+ REX_VK_FUNCTION(vkCreateGraphicsPipelines)
+ REX_VK_FUNCTION(vkCreateImage)
+ REX_VK_FUNCTION(vkCreateImageView)
++REX_VK_FUNCTION(vkCreatePipelineCache)
+ REX_VK_FUNCTION(vkCreatePipelineLayout)
+ REX_VK_FUNCTION(vkCreateQueryPool)
+ REX_VK_FUNCTION(vkCreateRenderPass)
+@@ -69,6 +70,7 @@ REX_VK_FUNCTION(vkDestroyFramebuffer)
+ REX_VK_FUNCTION(vkDestroyImage)
+ REX_VK_FUNCTION(vkDestroyImageView)
+ REX_VK_FUNCTION(vkDestroyPipeline)
++REX_VK_FUNCTION(vkDestroyPipelineCache)
+ REX_VK_FUNCTION(vkDestroyPipelineLayout)
+ REX_VK_FUNCTION(vkDestroyQueryPool)
+ REX_VK_FUNCTION(vkDestroyRenderPass)
+@@ -82,6 +84,7 @@ REX_VK_FUNCTION(vkGetBufferMemoryRequirements)
+ REX_VK_FUNCTION(vkGetDeviceQueue)
+ REX_VK_FUNCTION(vkGetFenceStatus)
+ REX_VK_FUNCTION(vkGetImageMemoryRequirements)
++REX_VK_FUNCTION(vkGetPipelineCacheData)
+ REX_VK_FUNCTION(vkGetQueryPoolResults)
+ REX_VK_FUNCTION(vkInvalidateMappedMemoryRanges)
+ REX_VK_FUNCTION(vkMapMemory)
+diff --git a/src/gpu/xenos/host/vulkan/vulkan_device.cpp b/src/gpu/xenos/host/vulkan/vulkan_device.cpp
+index ce14b1b0..242cc9f4 100644
+--- a/src/gpu/xenos/host/vulkan/vulkan_device.cpp
++++ b/src/gpu/xenos/host/vulkan/vulkan_device.cpp
+@@ -482,6 +482,7 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
+   device->properties_.driverVersion = properties.driverVersion;
+   device->properties_.vendorID = properties.vendorID;
+   device->properties_.deviceID = properties.deviceID;
++  std::memcpy(device->properties_.pipelineCacheUUID, properties.pipelineCacheUUID, VK_UUID_SIZE);
+   rex::string::CopyTruncating(device->properties_.deviceName, properties.deviceName,
+                               sizeof(device->properties_.deviceName));
+ 
+diff --git a/src/gpu/xenos/host/vulkan/vulkan_device.h b/src/gpu/xenos/host/vulkan/vulkan_device.h
+index b767602b..20e55160 100644
+--- a/src/gpu/xenos/host/vulkan/vulkan_device.h
++++ b/src/gpu/xenos/host/vulkan/vulkan_device.h
+@@ -60,6 +60,7 @@ class VulkanDevice : public rex::NonCopyable {
+     u32 driverVersion = 0;
+     u32 vendorID = 0;
+     u32 deviceID = 0;
++    u8 pipelineCacheUUID[VK_UUID_SIZE] = {};
+     char deviceName[VK_MAX_PHYSICAL_DEVICE_NAME_SIZE] = {};
+ 
+     u32 maxImageDimension2D = 4096;
+diff --git a/src/gpu/xenos/vulkan/pipeline_cache.cpp b/src/gpu/xenos/vulkan/pipeline_cache.cpp
+index bfab660d..0f52e62b 100644
+--- a/src/gpu/xenos/vulkan/pipeline_cache.cpp
++++ b/src/gpu/xenos/vulkan/pipeline_cache.cpp
+@@ -18,7 +18,10 @@
+ #include <array>
+ #include <atomic>
+ #include <cstdint>
++#include <chrono>
+ #include <cstring>
++#include <fstream>
++#include <iterator>
+ #include <memory>
+ #include <set>
+ #include <span>
+@@ -190,6 +193,8 @@ void VulkanPipelineCache::InitializeShaderStorage(const std::filesystem::path& c
+     return;
+   }
+ 
++  LoadVkPipelineCache(cache_root, title_id);
++
+   bool edram_fragment_shader_interlock =
+       render_target_cache_.GetPath() == RenderTargetCache::Path::kPixelShaderInterlock;
+ 
+@@ -532,6 +537,123 @@ void VulkanPipelineCache::InitializeShaderStorage(const std::filesystem::path& c
+   storage_.write_thread->SetName("Vulkan Storage writer");
+ }
+ 
++void VulkanPipelineCache::LoadVkPipelineCache(const std::filesystem::path& cache_root,
++                                              u32 title_id) {
++  if (vk_pipeline_cache_.load(std::memory_order_acquire) != VK_NULL_HANDLE) {
++    return;
++  }
++  const gpu::vulkan::VulkanDevice* const vulkan_device = command_processor_.GetVulkanDevice();
++  const gpu::vulkan::VulkanDevice::Functions& dfn = vulkan_device->GetFunctions();
++  const VkDevice device = vulkan_device->GetDevice();
++  const gpu::vulkan::VulkanDevice::Properties& properties = vulkan_device->GetProperties();
++
++  // Device-specific, so it goes under local rather than shareable, named by the driver's UUID.
++  std::string uuid;
++  for (u8 byte : properties.pipelineCacheUUID) {
++    uuid += std::format("{:02x}", byte);
++  }
++  std::filesystem::path dir = cache_root / "shaders" / "local";
++  std::error_code ec;
++  std::filesystem::create_directories(dir, ec);
++  vk_pipeline_cache_path_ = dir / std::format("{:08X}.{:04X}-{:04X}-{}.vkpc", title_id,
++                                              properties.vendorID, properties.deviceID, uuid);
++
++  std::vector<u8> data;
++  {
++    std::ifstream in(vk_pipeline_cache_path_, std::ios::binary);
++    if (in) {
++      data.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
++    }
++  }
++  // Header: length, version, vendor, device, UUID. Some drivers do not check it themselves.
++  if (!data.empty()) {
++    bool valid = data.size() >= 16 + VK_UUID_SIZE;
++    if (valid) {
++      u32 header[4];
++      std::memcpy(header, data.data(), sizeof(header));
++      valid = header[0] >= 16 + VK_UUID_SIZE && header[1] == VK_PIPELINE_CACHE_HEADER_VERSION_ONE &&
++              header[2] == properties.vendorID && header[3] == properties.deviceID &&
++              std::memcmp(data.data() + 16, properties.pipelineCacheUUID, VK_UUID_SIZE) == 0;
++    }
++    if (!valid) {
++      REXGPU_WARN("Vulkan pipeline cache: ignoring {}, it is from another driver",
++                  rex::string::PathToUTF8(vk_pipeline_cache_path_));
++      data.clear();
++    }
++  }
++
++  VkPipelineCacheCreateInfo create_info = {};
++  create_info.sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO;
++  create_info.initialDataSize = data.size();
++  create_info.pInitialData = data.empty() ? nullptr : data.data();
++  VkPipelineCache cache = VK_NULL_HANDLE;
++  VkResult result = dfn.vkCreatePipelineCache(device, &create_info, nullptr, &cache);
++  if (result != VK_SUCCESS && !data.empty()) {
++    REXGPU_WARN("Vulkan pipeline cache: the driver refused {} (result {}), starting empty",
++                rex::string::PathToUTF8(vk_pipeline_cache_path_), static_cast<i32>(result));
++    create_info.initialDataSize = 0;
++    create_info.pInitialData = nullptr;
++    data.clear();
++    result = dfn.vkCreatePipelineCache(device, &create_info, nullptr, &cache);
++  }
++  if (result != VK_SUCCESS) {
++    REXGPU_WARN("Vulkan pipeline cache: could not be created (result {})",
++                static_cast<i32>(result));
++    return;
++  }
++  vk_pipeline_cache_unsaved_.store(0, std::memory_order_relaxed);
++  vk_pipeline_cache_saved_size_ = data.size();
++  vk_pipeline_cache_.store(cache, std::memory_order_release);
++  REXGPU_INFO("Vulkan pipeline cache: loaded {} bytes from {}", data.size(),
++              rex::string::PathToUTF8(vk_pipeline_cache_path_));
++}
++
++void VulkanPipelineCache::SaveVkPipelineCache() {
++  std::lock_guard<std::mutex> lock(vk_pipeline_cache_save_lock_);
++  VkPipelineCache cache = vk_pipeline_cache_.load(std::memory_order_acquire);
++  if (cache == VK_NULL_HANDLE || vk_pipeline_cache_path_.empty()) {
++    return;
++  }
++  u32 unsaved = vk_pipeline_cache_unsaved_.exchange(0, std::memory_order_relaxed);
++  if (!unsaved) {
++    return;
++  }
++  const gpu::vulkan::VulkanDevice* const vulkan_device = command_processor_.GetVulkanDevice();
++  const gpu::vulkan::VulkanDevice::Functions& dfn = vulkan_device->GetFunctions();
++  const VkDevice device = vulkan_device->GetDevice();
++  size_t size = 0;
++  // Pipelines found in the cache leave its size as it was, and need no new file.
++  if (dfn.vkGetPipelineCacheData(device, cache, &size, nullptr) != VK_SUCCESS || !size ||
++      size == vk_pipeline_cache_saved_size_) {
++    return;
++  }
++  std::vector<u8> data(size);
++  if (dfn.vkGetPipelineCacheData(device, cache, &size, data.data()) != VK_SUCCESS) {
++    return;
++  }
++  // Written beside and renamed over, so a killed app never leaves half a file.
++  std::filesystem::path part = vk_pipeline_cache_path_;
++  part += ".part";
++  {
++    std::ofstream out(part, std::ios::binary | std::ios::trunc);
++    out.write(reinterpret_cast<const char*>(data.data()), static_cast<std::streamsize>(size));
++    if (!out) {
++      REXGPU_WARN("Vulkan pipeline cache: could not write {}", rex::string::PathToUTF8(part));
++      return;
++    }
++  }
++  std::error_code ec;
++  std::filesystem::rename(part, vk_pipeline_cache_path_, ec);
++  if (ec) {
++    REXGPU_WARN("Vulkan pipeline cache: could not replace {}: {}",
++                rex::string::PathToUTF8(vk_pipeline_cache_path_), ec.message());
++    return;
++  }
++  vk_pipeline_cache_saved_size_ = size;
++  REXGPU_INFO("Vulkan pipeline cache: saved {} bytes ({} pipelines since the last save)", size,
++              unsaved);
++}
++
+ void VulkanPipelineCache::ShutdownShaderStorage() {
+   storage_.Shutdown();
+ }
+@@ -584,6 +706,12 @@ void VulkanPipelineCache::Shutdown() {
+   const gpu::vulkan::VulkanDevice::Functions& dfn = vulkan_device->GetFunctions();
+   const VkDevice device = vulkan_device->GetDevice();
+ 
++  SaveVkPipelineCache();
++  if (VkPipelineCache cache = vk_pipeline_cache_.exchange(VK_NULL_HANDLE);
++      cache != VK_NULL_HANDLE) {
++    dfn.vkDestroyPipelineCache(device, cache, nullptr);
++  }
++
+   last_pipeline_ = nullptr;
+   for (const auto& pipeline_pair : pipelines_) {
+     VkPipeline pipeline = pipeline_pair.second.pipeline.load(std::memory_order_acquire);
+@@ -3060,8 +3188,12 @@ bool VulkanPipelineCache::CreatePipeline(const PipelineCreationArguments& creati
+   const gpu::vulkan::VulkanDevice::Functions& dfn = vulkan_device->GetFunctions();
+   const VkDevice device = vulkan_device->GetDevice();
+   VkPipeline pipeline;
+-  VkResult create_result = dfn.vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1,
+-                                                         &pipeline_create_info, nullptr, &pipeline);
++  VkResult create_result =
++      dfn.vkCreateGraphicsPipelines(device, vk_pipeline_cache_.load(std::memory_order_acquire), 1,
++                                    &pipeline_create_info, nullptr, &pipeline);
++  if (create_result == VK_SUCCESS) {
++    vk_pipeline_cache_unsaved_.fetch_add(1, std::memory_order_relaxed);
++  }
+   if (create_result != VK_SUCCESS) {
+     u64 ps_hash = creation_arguments.pixel_shader
+                       ? creation_arguments.pixel_shader->GetShader().GetUcodeDataHash()
+@@ -3168,7 +3300,13 @@ void VulkanPipelineCache::StorageWriteThread() {
+         flush_pipelines = true;
+       }
+       if (!shader && !write_pipeline && !flush_shaders && !flush_pipelines) {
+-        storage_.write_request_cond.wait(lock);
++        // After a few quiet seconds, save the driver's pipeline cache if it gained pipelines.
++        if (storage_.write_request_cond.wait_for(lock, std::chrono::seconds(3)) ==
++                std::cv_status::timeout &&
++            vk_pipeline_cache_unsaved_.load(std::memory_order_relaxed)) {
++          lock.unlock();
++          SaveVkPipelineCache();
++        }
+         continue;
+       }
+     }
+diff --git a/src/gpu/xenos/vulkan/pipeline_cache.h b/src/gpu/xenos/vulkan/pipeline_cache.h
+index b632a8ee..2a7b5cfd 100644
+--- a/src/gpu/xenos/vulkan/pipeline_cache.h
++++ b/src/gpu/xenos/vulkan/pipeline_cache.h
+@@ -395,6 +395,17 @@ class VulkanPipelineCache {
+   void StorageWriteThread();
+   gpu::ShaderStorage<Shader, PipelineStoredDescription> storage_;
+ 
++  // The driver's compiled pipelines, kept in a file between runs (one per driver build), so the
++  // pipelines recreated from storage at start-up and new ones seen before skip compilation.
++  void LoadVkPipelineCache(const std::filesystem::path& cache_root, u32 title_id);
++  // Writes the cache file if pipelines were created since the last save.
++  void SaveVkPipelineCache();
++  std::atomic<VkPipelineCache> vk_pipeline_cache_{VK_NULL_HANDLE};
++  std::filesystem::path vk_pipeline_cache_path_;
++  std::atomic<u32> vk_pipeline_cache_unsaved_{0};
++  size_t vk_pipeline_cache_saved_size_ = 0;
++  std::mutex vk_pipeline_cache_save_lock_;
++
+   mutable std::mutex creation_request_lock_;
+   std::condition_variable creation_request_cond_;
+   std::priority_queue<PipelineCreationArguments, std::vector<PipelineCreationArguments>,
+diff --git a/src/kernel/xboxkrnl/xboxkrnl_io.cpp b/src/kernel/xboxkrnl/xboxkrnl_io.cpp
+index b670ad67..79f0ad3c 100644
+--- a/src/kernel/xboxkrnl/xboxkrnl_io.cpp
++++ b/src/kernel/xboxkrnl/xboxkrnl_io.cpp
+@@ -10,6 +10,7 @@
+  */
+ 
+ #include <algorithm>
++#include <atomic>
+ #include <cstddef>
+ #include <cstring>
+ #include <limits>
+@@ -35,6 +36,7 @@
+ #include <rex/types.h>
+ #include <rex/kernel/types/io.h>
+ #include <rex/kernel/title_runtime.h>
++#include <rex/kernel/xboxkrnl.h>
+ #include <rex/kernel/object/event_object.h>
+ #include <rex/kernel/object/io_completion_object.h>
+ #include <rex/kernel/object/symbolic_link_object.h>
+@@ -157,6 +159,12 @@ static bool QueueCompletionAPC(u32 apc_routine, u32 apc_context, u32 io_status_b
+   return true;
+ }
+ 
++std::atomic<FileOpenFilter> g_file_open_filter{nullptr};
++
++void SetFileOpenFilter(FileOpenFilter filter) {
++  g_file_open_filter.store(filter);
++}
++
+ u32 NtCreateFile_entry(MappedU32 handle_out, u32 desired_access,
+                        GuestPtrT<X_OBJECT_ATTRIBUTES> object_attrs,
+                        GuestPtrT<X_IO_STATUS_BLOCK> io_status_block,
+@@ -186,6 +194,15 @@ u32 NtCreateFile_entry(MappedU32 handle_out, u32 desired_access,
+   if (!IsValidPath(target_path, PathUse::kExisting)) {
+     return X_STATUS_OBJECT_NAME_INVALID;
+   }
++  if (FileOpenFilter filter = g_file_open_filter.load(); filter && filter(target_path)) {
++    REXKRNL_DEBUG("NtCreateFile filtered out path={}", target_path);
++    if (io_status_block) {
++      io_status_block->status = X_STATUS_OBJECT_NAME_NOT_FOUND;
++      io_status_block->information = static_cast<u32>(filesystem::OpenAction::kDoesNotExist);
++    }
++    *handle_out = kXInvalidHandleValue;
++    return X_STATUS_OBJECT_NAME_NOT_FOUND;
++  }
+ 
+   Pinned<FileObject> root_file;
+   // 0xFFFFFFFD is ObDosDevices.

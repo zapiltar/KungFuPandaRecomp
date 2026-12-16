@@ -10,6 +10,7 @@ import android.system.ErrnoException;
 import android.system.Os;
 
 import java.io.File;
+import java.io.FileInputStream;
 import java.io.IOException;
 
 import org.libsdl.app.SDLActivity;
@@ -52,6 +53,15 @@ public class KfpActivity extends SDLActivity {
         File quit = new File(getExternalFilesDir(null), QUIT_FILE);
         quit.delete();
         useChosenDriver();
+        // Builds made before the shader recipe, or an APK with a newer one (once, under a second).
+        if (sDisc != null && ShaderPrep.needed(this)) {
+            try (ParcelFileDescriptor copy = sDisc.dup();
+                    FileInputStream in = new FileInputStream(copy.getFileDescriptor())) {
+                ShaderPrep.prepare(this, in.getChannel());
+            } catch (IOException | RuntimeException e) {
+                android.util.Log.w("kfp", "shader recipe: " + e);
+            }
+        }
         // 30 fps is the default until the renderer can hold 60 in busy scenes.
         GameConfig config = new GameConfig(this);
         if (config.get("gpu.frame_limit", null) == null) {
