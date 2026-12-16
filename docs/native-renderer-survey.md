@@ -79,6 +79,38 @@ A native renderer does not need to replace 181 functions. It needs:
 
 The emulated path stays as the fallback (one switch), so each step can be compared with it.
 
+## Stage 2: the device state map
+
+The flush at draw time (0x8220A340) and the dirty-group writer (0x82208E70) show how state
+reaches the GPU:
+
+- The device's register copy is **not a flat register file**. It is packed in groups (for
+  example the register at 0x2001 lives at device+10372 and 0x2208 at device+10580), and most
+  render state is uploaded in bulk with SET_CONSTANT packets (`0x2D01`) straight from those
+  groups. Only 29 registers are ever written one at a time, mostly by the draw, clear and
+  resolve functions.
+- Shaders are bound at flush time from device+12692 (vertex) and device+12696 (pixel); their
+  microcode is loaded with IM_LOAD packets, constants with LOAD_ALU_CONST.
+
+So reading the device object directly would mean decoding every group layout by hand, and
+getting any of them wrong breaks rendering in ways that are hard to see. The packet stream
+already carries exactly the same values, and the SDK decodes it into a register file on its
+own CPU thread. Our measurements show the CPU side is not the limit (the game reached 52-60 fps
+with GPU work skipped, packet decoding included).
+
+**Revised plan:** keep the packet stream as the state source and replace the **GPU back end**
+under it, which is where the cost is:
+
+| Cost today | Native back end |
+|---|---|
+| Render targets live in an emulated 10 MB EDRAM buffer; every pass loads and stores it | Each render target is a real Vulkan image, kept for as long as its pass lasts |
+| Resolves are compute copies out of EDRAM, then texture re-uploads | The image is handed to the texture that the resolve writes (hook at 0x821FF868 gives source surface and destination texture); a plain copy only when formats differ |
+| Render passes break at every resolve and state change | One render pass per D3D pass, stored on chip (Adreno tiles) |
+| Per-draw descriptor and constant updates | Descriptors cached per texture set, constants in one ring buffer per frame |
+
+The D3D hooks are used only for what the packet stream does not say: which surface a resolve
+turns into which texture, and where passes begin and end.
+
 ## Estimate
 
 | Stage | Work |
