@@ -8,6 +8,16 @@ project(kfp LANGUAGES CXX)
 set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
+# Custom Adreno drivers (Turnip) on Android, loaded with libadrenotools.
+if (ANDROID)
+  set(REXGLUE_ADRENOTOOLS_DIR "${CMAKE_CURRENT_SOURCE_DIR}/thirdparty/libadrenotools")
+endif ()
+
+# Custom Adreno drivers (Turnip) on Android, loaded with libadrenotools.
+if (ANDROID)
+  set(REXGLUE_ADRENOTOOLS_DIR "${CMAKE_CURRENT_SOURCE_DIR}/thirdparty/libadrenotools")
+endif ()
+
 if (REXSDK_DIR)
   add_subdirectory("${REXSDK_DIR}" rexglue-sdk)
 else ()

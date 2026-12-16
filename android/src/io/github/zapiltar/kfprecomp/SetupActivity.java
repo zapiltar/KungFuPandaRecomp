@@ -44,6 +44,7 @@ import java.util.List;
  */
 public class SetupActivity extends Activity {
     private static final int REQUEST_PICK_ISO = 1;
+    private static final int REQUEST_PICK_DRIVER = 2;
     private static final String PREFS = "setup";
     private static final String KEY_ISO = "iso_uri";
     /** Set while a direct start is under way; KfpActivity clears it once the game runs. */
@@ -434,7 +435,7 @@ public class SetupActivity extends Activity {
             boolean outdated = GameBuilder.gameLibrary(this).exists();
             mStatus.setText(outdated
                     ? "The app was updated, so the game needs building again. This takes a few minutes; keep the app open while it builds."
-                    : "Before the first play, the game's code is built for this device from your disc. The first build downloads the compiler (once) and takes a few minutes; keep the app open while it builds.");
+                    : "Before the first play, the game's code is built for this device from your disc. It takes a few minutes; keep the app open while it builds.");
             mPlay.setVisibility(View.GONE);
             mBuild.setVisibility(View.VISIBLE);
             mBuild.setText(outdated ? "Rebuild game" : "Build game");
@@ -530,6 +531,12 @@ public class SetupActivity extends Activity {
     @Override
     protected void onActivityResult(int request, int result, Intent data) {
         super.onActivityResult(request, result, data);
+        if (request == REQUEST_PICK_DRIVER) {
+            if (result == RESULT_OK && data != null && data.getData() != null) {
+                importDriver(data.getData());
+            }
+            return;
+        }
         if (request != REQUEST_PICK_ISO || result != RESULT_OK || data == null || data.getData() == null) {
             return;
         }
@@ -854,6 +861,11 @@ public class SetupActivity extends Activity {
                 i -> mConfig.setString("gpu.xenos.swap_post_effect", effects[i])));
         col.addView(quality, gap(14));
 
+        mDriverCard = card();
+        mDriverCard.setPadding(dp(8), dp(14), dp(8), dp(8));
+        fillDriverCard();
+        col.addView(mDriverCard, gap(14));
+
         LinearLayout soon = card();
         soon.addView(sectionLabel("Coming later"));
         TextView s = text("Upscaling with AMD FSR 1 or Snapdragon Game Super Resolution, and image sharpening. "
@@ -865,6 +877,81 @@ public class SetupActivity extends Activity {
                 13, TEXT_FAINT, false);
         col.addView(note, gap(14));
         return col;
+    }
+
+    // --- GPU driver ---------------------------------------------------------------------------
+
+    private LinearLayout mDriverCard;
+
+    /** Stock driver or an imported one (Turnip and the like); rebuilt after an import. */
+    private void fillDriverCard() {
+        mDriverCard.removeAllViews();
+        TextView label = sectionLabel("GPU driver");
+        label.setPadding(dp(12), 0, 0, dp(6));
+        mDriverCard.addView(label);
+
+        java.util.List<Drivers.Driver> drivers = Drivers.list(this);
+        String[] names = new String[drivers.size() + 1];
+        names[0] = "Stock (Qualcomm)";
+        for (int i = 0; i < drivers.size(); i++) {
+            names[i + 1] = drivers.get(i).name;
+        }
+        mDriverCard.addView(choiceRow("Vulkan driver",
+                "Turnip is an open-source driver that can be faster. If the game fails to start with it, "
+                        + "it falls back to the stock driver.",
+                names,
+                () -> {
+                    Drivers.Driver sel = Drivers.selected(this);
+                    if (sel == null) return 0;
+                    for (int i = 0; i < drivers.size(); i++) {
+                        if (drivers.get(i).folder.equals(sel.folder)) return i + 1;
+                    }
+                    return 0;
+                },
+                i -> Drivers.select(this, i == 0 ? null : drivers.get(i - 1))));
+
+        LinearLayout buttons = new LinearLayout(this);
+        buttons.setOrientation(LinearLayout.HORIZONTAL);
+        buttons.setPadding(dp(16), dp(8), dp(16), dp(8));
+        TextView add = button("Import driver (.zip)", false);
+        add.setOnClickListener(v -> {
+            Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+            i.addCategory(Intent.CATEGORY_OPENABLE);
+            i.setType("application/zip");
+            i.putExtra(Intent.EXTRA_MIME_TYPES, new String[] {"application/zip", "application/octet-stream"});
+            startActivityForResult(i, REQUEST_PICK_DRIVER);
+        });
+        buttons.addView(add);
+        Drivers.Driver sel = Drivers.selected(this);
+        if (sel != null) {
+            TextView remove = button("Remove this driver", false);
+            remove.setOnClickListener(v -> {
+                Drivers.remove(this, sel);
+                fillDriverCard();
+            });
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            lp.leftMargin = dp(12);
+            buttons.addView(remove, lp);
+        }
+        mDriverCard.addView(buttons);
+        mDriverStatus = text("Driver packages in the adrenotools format (meta.json and a .so), "
+                + "like the ones Eden and other emulators use.", 12, TEXT_FAINT, false);
+        mDriverStatus.setPadding(dp(16), dp(4), dp(16), dp(6));
+        mDriverCard.addView(mDriverStatus);
+    }
+
+    private TextView mDriverStatus;
+
+    private void importDriver(Uri uri) {
+        try {
+            Drivers.Driver d = Drivers.install(this, uri);
+            Drivers.select(this, d);
+            fillDriverCard();
+            mDriverStatus.setText("Installed and chosen: " + d.name);
+        } catch (java.io.IOException | RuntimeException e) {
+            mDriverStatus.setText("Could not import the driver: " + e.getMessage());
+        }
     }
 
     // --- keys -------------------------------------------------------------------------------

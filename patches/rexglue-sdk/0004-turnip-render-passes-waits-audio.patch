@@ -1,0 +1,621 @@
+diff --git a/cmake/rexglue_link_audit.cmake b/cmake/rexglue_link_audit.cmake
+index f1b30375..6cc0be1f 100644
+--- a/cmake/rexglue_link_audit.cmake
++++ b/cmake/rexglue_link_audit.cmake
+@@ -277,7 +277,8 @@ rexglue_audit_export_visibility()
+ # builds, since a binary without them frees blocks of other binaries with the CRT.
+ function (rexglue_audit_host_allocator)
+   # This one models a library that is no module of the SDK, and has no forwarders.
+-  set(allocator_exempt rexmod-test-nomodule)
++  # libadrenotools hooks (Android) run inside the Vulkan driver namespace and allocate nothing of ours.
++  set(allocator_exempt rexmod-test-nomodule hook_impl main_hook file_redirect_hook gsl_alloc_hook)
+   _rexglue_collect_targets("${PROJECT_SOURCE_DIR}" all_targets)
+   _rexglue_collect_targets("${PROJECT_SOURCE_DIR}/thirdparty" third_party)
+   set(missing "")
+diff --git a/include/rex/platform/dynlib.h b/include/rex/platform/dynlib.h
+index 7a835363..d6e38937 100644
+--- a/include/rex/platform/dynlib.h
++++ b/include/rex/platform/dynlib.h
+@@ -57,6 +57,16 @@ class REX_API DynamicLibrary : public rex::MoveOnly {
+    */
+   bool Attach(const std::filesystem::path& path);
+ 
++  /**
++   * Takes ownership of a handle another loader opened (dlopen or LoadLibrary), closing any held
++   * library. Close() releases it as usual.
++   */
++  void Adopt(void* handle) {
++    Close();
++    handle_ = handle;
++    last_error_.clear();
++  }
++
+   /** Closes the library. Safe when nothing is loaded. */
+   void Close();
+ 
+diff --git a/src/apu/audio_system.cpp b/src/apu/audio_system.cpp
+index c90b8cb2..daff2019 100644
+--- a/src/apu/audio_system.cpp
++++ b/src/apu/audio_system.cpp
+@@ -68,6 +68,8 @@ struct AudioSystem::State {
+   u32 out_samples = 0;
+   u32 out_pos = 0;
+   u32 out_channels = 0;
++  // Set once the title puts sound in the centre, LFE or surround channels.
++  bool surround_seen = false;
+   bool pad = false;
+   MoveOnlyFunction<void(u32)> mix_period;
+ 
+@@ -253,7 +255,23 @@ Result<void> AudioSystem::Start(rex::apu::IAudioDriver* device) {
+       MixSurround(s.out.data(), s.planar.data(), rex::apu::kAudioChannelSamples, weights,
+                   constant_gain);
+     } else {
+-      MixStereo(s.out.data(), s.planar.data(), rex::apu::kAudioChannelSamples, StereoWeights{},
++      // The ITU fold leaves headroom for the other four channels. A title that only fills the
++      // front pair (many do) would lose 4.6 dB to it, so the fold scale applies only once one of
++      // the other channels has carried sound.
++      if (!s.surround_seen) {
++        const f32* rest = s.planar.data() + 2 * rex::apu::kAudioChannelSamples;
++        for (size_t i = 0; i < 4 * rex::apu::kAudioChannelSamples; ++i) {
++          if (rest[i] != 0.0f) {
++            s.surround_seen = true;
++            break;
++          }
++        }
++      }
++      StereoWeights weights;
++      if (!s.surround_seen) {
++        weights.scale = 1.0f;
++      }
++      MixStereo(s.out.data(), s.planar.data(), rex::apu::kAudioChannelSamples, weights,
+                 constant_gain);
+     }
+     s.out_channels = out_channels;
+diff --git a/src/gpu/xenos/CMakeLists.txt b/src/gpu/xenos/CMakeLists.txt
+index 958fff92..0161a683 100644
+--- a/src/gpu/xenos/CMakeLists.txt
++++ b/src/gpu/xenos/CMakeLists.txt
+@@ -221,3 +221,18 @@ if (REXGLUE_GPU_D3D12)
+     )
+   endif ()
+ endif ()
++
++# A custom Adreno Vulkan driver loader (libadrenotools, BSD-2-Clause) when the project gives its
++# source folder. Its hook libraries are built into the output folder and must ship with the app.
++if (ANDROID AND REXGLUE_ADRENOTOOLS_DIR AND TARGET rexgpu-xenos-vulkan)
++  set(_rex_shared ${BUILD_SHARED_LIBS})
++  set(BUILD_SHARED_LIBS OFF)
++  add_subdirectory("${REXGLUE_ADRENOTOOLS_DIR}" "${CMAKE_BINARY_DIR}/adrenotools")
++  set(BUILD_SHARED_LIBS ${_rex_shared})
++  set_target_properties(adrenotools linkernsbypass PROPERTIES POSITION_INDEPENDENT_CODE ON)
++  foreach (_t adrenotools linkernsbypass hook_impl main_hook file_redirect_hook gsl_alloc_hook)
++    target_compile_options(${_t} PRIVATE -Wno-error)
++  endforeach ()
++  target_link_libraries(rexgpu-xenos-vulkan PRIVATE adrenotools)
++  target_compile_definitions(rexgpu-xenos-vulkan PRIVATE REX_HAS_ADRENOTOOLS=1)
++endif ()
+diff --git a/src/gpu/xenos/host/vulkan/vulkan_instance.cpp b/src/gpu/xenos/host/vulkan/vulkan_instance.cpp
+index d2f54372..0ae5fa12 100644
+--- a/src/gpu/xenos/host/vulkan/vulkan_instance.cpp
++++ b/src/gpu/xenos/host/vulkan/vulkan_instance.cpp
+@@ -27,6 +27,13 @@
+ #include "vulkan_moltenvk.h"
+ #endif
+ 
++#if REX_PLATFORM_ANDROID && defined(REX_HAS_ADRENOTOOLS)
++#include <dlfcn.h>
++#include <cstdlib>
++#include <filesystem>
++#include <adrenotools/driver.h>
++#endif
++
+ namespace rex {
+ namespace gpu {
+ namespace vulkan {
+@@ -72,6 +79,32 @@ std::unique_ptr<VulkanInstance> VulkanInstance::Create(const bool with_surface,
+     return nullptr;
+   }
+ #else
++#if REX_PLATFORM_ANDROID && defined(REX_HAS_ADRENOTOOLS)
++  // A custom Adreno driver (such as Mesa Turnip) through libadrenotools. The app sets
++  // REX_VULKAN_DRIVER to the driver's full path in its private storage and
++  // REX_ADRENOTOOLS_HOOK_DIR to its native library folder; the system driver is the fallback.
++  {
++    const char* driver = std::getenv("REX_VULKAN_DRIVER");
++    const char* hook_dir = std::getenv("REX_ADRENOTOOLS_HOOK_DIR");
++    if (driver && *driver && hook_dir && *hook_dir) {
++      const std::filesystem::path driver_path(driver);
++      std::string driver_dir = driver_path.parent_path().string() + "/";
++      std::string hooks = std::string(hook_dir) + "/";
++      std::string driver_name = driver_path.filename().string();
++      void* handle = adrenotools_open_libvulkan(RTLD_NOW, ADRENOTOOLS_DRIVER_CUSTOM, nullptr,
++                                                hooks.c_str(), driver_dir.c_str(),
++                                                driver_name.c_str(), nullptr, nullptr);
++      if (handle) {
++        vulkan_instance->loader_.Adopt(handle);
++        loader_loaded = true;
++        REXUI_INFO("Loaded the custom Vulkan driver {}", driver);
++      } else {
++        REXUI_WARN("Could not load the custom Vulkan driver {}, using the system driver", driver);
++      }
++    }
++  }
++  if (!loader_loaded)
++#endif
+   loader_loaded = vulkan_instance->loader_.Load(kVulkanLoader);
+   if (!loader_loaded) {
+     REXUI_FAIL(nullptr, "Failed to load {}", kVulkanLoader);
+diff --git a/src/gpu/xenos/vulkan/command_processor.h b/src/gpu/xenos/vulkan/command_processor.h
+index bfecd5ce..ffccd251 100644
+--- a/src/gpu/xenos/vulkan/command_processor.h
++++ b/src/gpu/xenos/vulkan/command_processor.h
+@@ -713,6 +713,19 @@ class VulkanCommandProcessor : public CommandProcessor {
+   std::vector<PendingBarrier> pending_barriers_;
+   PendingBarrier current_pending_barrier_;
+ 
++ public:
++  /** Whether barriers are waiting to be recorded by SubmitBarriers. */
++  bool HasPendingBarriers() const {
++    return !pending_barriers_.empty() || current_pending_barrier_.src_stage_mask ||
++           current_pending_barrier_.dst_stage_mask ||
++           current_pending_barrier_.buffer_memory_barriers_offset <
++               pending_barriers_buffer_memory_barriers_.size() ||
++           current_pending_barrier_.image_memory_barriers_offset <
++               pending_barriers_image_memory_barriers_.size();
++  }
++
++ private:
++
+   static constexpr VkDeviceSize kScratchBufferSizeIncrement = VkDeviceSize{16} * 1024 * 1024;
+   VkDeviceMemory scratch_buffer_memory_ = VK_NULL_HANDLE;
+   VkBuffer scratch_buffer_ = VK_NULL_HANDLE;
+diff --git a/src/gpu/xenos/vulkan/deferred_command_buffer.cpp b/src/gpu/xenos/vulkan/deferred_command_buffer.cpp
+index 6b4b4726..bd6b9437 100644
+--- a/src/gpu/xenos/vulkan/deferred_command_buffer.cpp
++++ b/src/gpu/xenos/vulkan/deferred_command_buffer.cpp
+@@ -9,6 +9,7 @@
+  * @modified    Tom Clay, 2026 - Adapted for ReXGlue runtime
+  */
+ 
++#include <algorithm>
+ #include <cstddef>
+ #include <cstdint>
+ #include <cstring>
+@@ -28,7 +29,155 @@ DeferredCommandBuffer::DeferredCommandBuffer(const VulkanCommandProcessor& comma
+ }
+ 
+ void DeferredCommandBuffer::Reset() {
++  REX_ASSERT(!hoisting_);
+   command_stream_.Clear();
++  hoist_count_ = 0;
++  in_pass_ = false;
++}
++
++bool DeferredCommandBuffer::BeginHoist() {
++  if (!in_pass_ || hoisting_) {
++    return false;
++  }
++  if (!hoist_count_ || hoists_[hoist_count_ - 1].offset != pass_begin_offset_) {
++    if (hoist_count_ == hoists_.size()) {
++      hoists_.emplace_back();
++    }
++    Hoist& hoist = hoists_[hoist_count_++];
++    hoist.offset = pass_begin_offset_;
++    hoist.stream.Clear();
++  }
++  std::swap(command_stream_, hoists_[hoist_count_ - 1].stream);
++  hoisting_ = true;
++  return true;
++}
++
++void DeferredCommandBuffer::EndHoist() {
++  REX_ASSERT(hoisting_);
++  std::swap(command_stream_, hoists_[hoist_count_ - 1].stream);
++  hoisting_ = false;
++}
++
++void DeferredCommandBuffer::ComputePassAreas() {
++  // A render pass's area is the full render target, which in host render target mode is the
++  // whole EDRAM height (often 1280x2048 for a 1280x720 frame). Tiled GPUs load and store every
++  // attachment over the render area, so passes are narrowed to the union of the scissors of their
++  // draws and the rectangles of their clears. Passes that clear on load, or that draw before any
++  // scissor was set, keep their area. A width of 0 means "keep".
++  pass_areas_.clear();
++  const uintmax_t* stream = command_stream_.Data();
++  size_t remaining = command_stream_.Size();
++  bool scissor_known = false;
++  VkRect2D scissor = {};
++  bool in_pass = false, keep = false, any = false;
++  i64 x0 = 0, y0 = 0, x1 = 0, y1 = 0;
++  auto add = [&](const VkRect2D& r) {
++    const i64 rx0 = r.offset.x, ry0 = r.offset.y;
++    const i64 rx1 = rx0 + r.extent.width, ry1 = ry0 + r.extent.height;
++    if (rx1 <= rx0 || ry1 <= ry0) return;
++    if (!any) {
++      x0 = rx0; y0 = ry0; x1 = rx1; y1 = ry1;
++      any = true;
++    } else {
++      x0 = std::min(x0, rx0); y0 = std::min(y0, ry0);
++      x1 = std::max(x1, rx1); y1 = std::max(y1, ry1);
++    }
++  };
++  while (remaining) {
++    const CommandHeader& header = *reinterpret_cast<const CommandHeader*>(stream);
++    stream += kCommandHeaderSizeElements;
++    remaining -= kCommandHeaderSizeElements;
++    const u8* args_bytes = reinterpret_cast<const u8*>(stream);
++    switch (header.command) {
++      case Command::kVkSetScissor: {
++        auto& args = *reinterpret_cast<const ArgsVkSetScissor*>(stream);
++        if (args.first_scissor == 0 && args.scissor_count) {
++          scissor = *reinterpret_cast<const VkRect2D*>(
++              args_bytes + rex::RoundUpPow2(sizeof(ArgsVkSetScissor), alignof(VkRect2D)));
++          scissor_known = true;
++        }
++      } break;
++      case Command::kVkBeginRenderPass: {
++        auto& args = *reinterpret_cast<const ArgsVkBeginRenderPass*>(stream);
++        in_pass = true;
++        any = false;
++        keep = args.clear_value_count != 0;
++      } break;
++      case Command::kVkBeginRendering: {
++        auto& args = *reinterpret_cast<const ArgsVkBeginRendering*>(stream);
++        in_pass = true;
++        any = false;
++        keep = false;
++        size_t offset_bytes =
++            rex::RoundUpPow2(sizeof(ArgsVkBeginRendering), alignof(VkRenderingAttachmentInfo));
++        const auto* attachments =
++            reinterpret_cast<const VkRenderingAttachmentInfo*>(args_bytes + offset_bytes);
++        const u32 count = args.color_attachment_count + (args.has_depth_attachment ? 1 : 0) +
++                          (args.has_stencil_attachment ? 1 : 0);
++        for (u32 i = 0; i < count; ++i) {
++          keep |= attachments[i].loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR;
++        }
++      } break;
++      case Command::kVkDraw:
++      case Command::kVkDrawIndexed:
++        if (in_pass) {
++          if (scissor_known) {
++            add(scissor);
++          } else {
++            keep = true;
++          }
++        }
++        break;
++      case Command::kVkClearAttachments: {
++        auto& args = *reinterpret_cast<const ArgsVkClearAttachments*>(stream);
++        size_t offset_bytes =
++            rex::RoundUpPow2(sizeof(ArgsVkClearAttachments), alignof(VkClearAttachment));
++        offset_bytes = rex::RoundUpPow2(
++            offset_bytes + sizeof(VkClearAttachment) * args.attachment_count, alignof(VkClearRect));
++        const auto* rects = reinterpret_cast<const VkClearRect*>(args_bytes + offset_bytes);
++        for (u32 i = 0; i < args.rect_count; ++i) {
++          add(rects[i].rect);
++        }
++      } break;
++      case Command::kVkEndRenderPass:
++      case Command::kVkEndRendering: {
++        VkRect2D area = {};
++        if (in_pass && !keep && any) {
++          area.offset = {static_cast<i32>(x0), static_cast<i32>(y0)};
++          area.extent = {static_cast<u32>(x1 - x0), static_cast<u32>(y1 - y0)};
++        }
++        pass_areas_.push_back(area);
++        in_pass = false;
++      } break;
++      default:
++        break;
++    }
++    stream += header.arguments_size_elements;
++    remaining -= header.arguments_size_elements;
++  }
++  if (in_pass) {
++    pass_areas_.push_back(VkRect2D{});
++  }
++}
++
++/** The narrowed area of a pass, within its original area, or the original. */
++static VkRect2D NarrowArea(const VkRect2D& original, const VkRect2D& narrowed) {
++  if (!narrowed.extent.width || !narrowed.extent.height) {
++    return original;
++  }
++  const i64 x0 = std::max<i64>(original.offset.x, narrowed.offset.x);
++  const i64 y0 = std::max<i64>(original.offset.y, narrowed.offset.y);
++  const i64 x1 = std::min<i64>(i64(original.offset.x) + original.extent.width,
++                               i64(narrowed.offset.x) + narrowed.extent.width);
++  const i64 y1 = std::min<i64>(i64(original.offset.y) + original.extent.height,
++                               i64(narrowed.offset.y) + narrowed.extent.height);
++  if (x1 <= x0 || y1 <= y0) {
++    return original;
++  }
++  VkRect2D r;
++  r.offset = {static_cast<i32>(x0), static_cast<i32>(y0)};
++  r.extent = {static_cast<u32>(x1 - x0), static_cast<u32>(y1 - y0)};
++  return r;
+ }
+ 
+ void DeferredCommandBuffer::Execute(VkCommandBuffer command_buffer) {
+@@ -36,9 +185,26 @@ void DeferredCommandBuffer::Execute(VkCommandBuffer command_buffer) {
+ 
+   const gpu::vulkan::VulkanDevice::Functions& dfn =
+       command_processor_.GetVulkanDevice()->GetFunctions();
+-  const uintmax_t* stream = command_stream_.Data();
+-  size_t stream_remaining = command_stream_.Size();
++
++  const uintmax_t* const main_base = command_stream_.Data();
++  size_t hoist_index = 0;
++  ComputePassAreas();
++  size_t pass_index = 0;
++  auto next_area = [&](const VkRect2D& original) {
++    return pass_index < pass_areas_.size() ? NarrowArea(original, pass_areas_[pass_index++])
++                                           : original;
++  };
++  auto run = [&](auto& self, const uintmax_t* stream, size_t stream_remaining,
++                 bool is_main) -> void {
+   while (stream_remaining) {
++    if (is_main) {
++      // Hoisted commands (BeginHoist) run before the render pass they were recorded in begins.
++      const size_t offset = static_cast<size_t>(stream - main_base);
++      while (hoist_index < hoist_count_ && hoists_[hoist_index].offset == offset) {
++        const Hoist& hoist = hoists_[hoist_index++];
++        self(self, hoist.stream.Data(), hoist.stream.Size(), false);
++      }
++    }
+     const CommandHeader& header = *reinterpret_cast<const CommandHeader*>(stream);
+     stream += kCommandHeaderSizeElements;
+     stream_remaining -= kCommandHeaderSizeElements;
+@@ -52,7 +218,7 @@ void DeferredCommandBuffer::Execute(VkCommandBuffer command_buffer) {
+         render_pass_begin_info.pNext = nullptr;
+         render_pass_begin_info.renderPass = args.render_pass;
+         render_pass_begin_info.framebuffer = args.framebuffer;
+-        render_pass_begin_info.renderArea = args.render_area;
++        render_pass_begin_info.renderArea = next_area(args.render_area);
+         render_pass_begin_info.clearValueCount = args.clear_value_count;
+         if (render_pass_begin_info.clearValueCount) {
+           offset_bytes = rex::RoundUpPow2(offset_bytes, alignof(VkClearValue));
+@@ -210,7 +376,7 @@ void DeferredCommandBuffer::Execute(VkCommandBuffer command_buffer) {
+         VkRenderingInfo rendering_info = {};
+         rendering_info.sType = VK_STRUCTURE_TYPE_RENDERING_INFO;
+         rendering_info.flags = args.flags;
+-        rendering_info.renderArea = args.render_area;
++        rendering_info.renderArea = next_area(args.render_area);
+         rendering_info.layerCount = args.layer_count;
+         rendering_info.viewMask = args.view_mask;
+         rendering_info.colorAttachmentCount = args.color_attachment_count;
+@@ -319,6 +485,8 @@ void DeferredCommandBuffer::Execute(VkCommandBuffer command_buffer) {
+     stream += header.arguments_size_elements;
+     stream_remaining -= header.arguments_size_elements;
+   }
++  };
++  run(run, main_base, command_stream_.Size(), true);
+ }
+ 
+ void DeferredCommandBuffer::CmdVkPipelineBarrier(
+@@ -409,6 +577,14 @@ void DeferredCommandBuffer::CmdVkBeginRendering(const VkRenderingInfo* rendering
+ }
+ 
+ void* DeferredCommandBuffer::WriteCommand(Command command, size_t arguments_size_bytes) {
++  if (!hoisting_) {
++    if (command == Command::kVkBeginRenderPass || command == Command::kVkBeginRendering) {
++      pass_begin_offset_ = command_stream_.Size();
++      in_pass_ = true;
++    } else if (command == Command::kVkEndRenderPass || command == Command::kVkEndRendering) {
++      in_pass_ = false;
++    }
++  }
+   return command_stream_.Write(command, arguments_size_bytes);
+ }
+ 
+diff --git a/src/gpu/xenos/vulkan/deferred_command_buffer.h b/src/gpu/xenos/vulkan/deferred_command_buffer.h
+index 23552ca6..7167e8f1 100644
+--- a/src/gpu/xenos/vulkan/deferred_command_buffer.h
++++ b/src/gpu/xenos/vulkan/deferred_command_buffer.h
+@@ -33,6 +33,16 @@ class DeferredCommandBuffer {
+   void Reset();
+   void Execute(VkCommandBuffer command_buffer);
+ 
++  /**
++   * Inside a render pass, makes the commands recorded until EndHoist run just before the pass
++   * begins instead, so work that is not allowed in a render pass (such as buffer uploads) does
++   * not split it. The caller must make sure that nothing the pass has done so far depends on the
++   * order. Returns false, recording nothing differently, outside a render pass.
++   */
++  bool BeginHoist();
++  void EndHoist();
++  bool IsInRenderPass() const { return in_pass_; }
++
+   // render_pass_begin->pNext must be null.
+   void CmdVkBeginRenderPass(const VkRenderPassBeginInfo* render_pass_begin,
+                             VkSubpassContents contents) {
+@@ -578,6 +588,20 @@ class DeferredCommandBuffer {
+ 
+   /** uintmax_t elements give uint64_t and pointer alignment to all structures. */
+   Stream command_stream_;
++
++  /** Commands that run before the command at offset (in elements) of the main stream. */
++  struct Hoist {
++    size_t offset = 0;
++    Stream stream;
++  };
++  std::vector<Hoist> hoists_;
++  /** Per render pass of the main stream, the area its draws and clears can touch. */
++  std::vector<VkRect2D> pass_areas_;
++  void ComputePassAreas();
++  size_t hoist_count_ = 0;
++  size_t pass_begin_offset_ = 0;
++  bool in_pass_ = false;
++  bool hoisting_ = false;
+ };
+ 
+ }  // namespace rex::gpu::vulkan
+diff --git a/src/gpu/xenos/vulkan/shared_memory.cpp b/src/gpu/xenos/vulkan/shared_memory.cpp
+index 070c6a42..cfab9a85 100644
+--- a/src/gpu/xenos/vulkan/shared_memory.cpp
++++ b/src/gpu/xenos/vulkan/shared_memory.cpp
+@@ -260,13 +260,43 @@ bool VulkanSharedMemory::UploadRanges(const std::vector<std::pair<u32, u32>>& up
+     return true;
+   }
+   // The ranges are sorted, so front and back bound the barrier.
+-  Use(Usage::kTransferDestination,
++  const std::pair<u32, u32> written_range =
+       std::make_pair(upload_page_ranges.front().first << GetPageSizeLog2(),
+                      (upload_page_ranges.back().first + upload_page_ranges.back().second -
+                       upload_page_ranges.front().first)
+-                         << GetPageSizeLog2()));
+-  command_processor_.SubmitBarriers(true);
++                         << GetPageSizeLog2());
+   DeferredCommandBuffer& command_buffer = command_processor_.GetDeferredCommandBuffer();
++  // Inside a render pass, the upload runs just before the pass begins rather than ending it:
++  // on tiled GPUs every split pass loads and stores its whole render targets again. The draws
++  // of the pass recorded so far then read the new data, which is the same where they read, as a
++  // title never overwrites memory that submitted GPU work still reads. Not when the pass's draws
++  // may have written the buffer (memexport), or when other barriers are waiting to go first.
++  const bool hoist = last_usage_ != Usage::kGuestDrawReadWrite &&
++                     !command_processor_.HasPendingBarriers() && command_buffer.BeginHoist();
++  VkPipelineStageFlags read_stage_mask;
++  VkAccessFlags read_access_mask;
++  GetUsageMasks(Usage::kRead, read_stage_mask, read_access_mask);
++  VkBufferMemoryBarrier hoist_barrier = {};
++  if (hoist) {
++    VkPipelineStageFlags last_stage_mask;
++    VkAccessFlags last_access_mask;
++    GetUsageMasks(last_usage_, last_stage_mask, last_access_mask);
++    hoist_barrier.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;
++    hoist_barrier.srcAccessMask =
++        last_access_mask | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
++    hoist_barrier.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
++    hoist_barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
++    hoist_barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
++    hoist_barrier.buffer = buffer_;
++    hoist_barrier.offset = written_range.first;
++    hoist_barrier.size = written_range.second;
++    command_buffer.CmdVkPipelineBarrier(last_stage_mask | read_stage_mask,
++                                        VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 1,
++                                        &hoist_barrier, 0, nullptr);
++  } else {
++    Use(Usage::kTransferDestination, written_range);
++    command_processor_.SubmitBarriers(true);
++  }
+   u64 submission_current = command_processor_.GetCurrentSubmission();
+   bool successful = true;
+   upload_regions_.clear();
+@@ -323,6 +353,15 @@ bool VulkanSharedMemory::UploadRanges(const std::vector<std::pair<u32, u32>>& up
+                                    upload_regions_.data());
+     upload_regions_.clear();
+   }
++  if (hoist) {
++    hoist_barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
++    hoist_barrier.dstAccessMask = read_access_mask;
++    command_buffer.CmdVkPipelineBarrier(VK_PIPELINE_STAGE_TRANSFER_BIT, read_stage_mask, 0, 0,
++                                        nullptr, 1, &hoist_barrier, 0, nullptr);
++    command_buffer.EndHoist();
++    last_usage_ = Usage::kRead;
++    last_written_range_ = std::make_pair(0u, 0u);
++  }
+   return successful;
+ }
+ 
+diff --git a/src/hid/sdl3/sdl3_input_driver.cpp b/src/hid/sdl3/sdl3_input_driver.cpp
+index 56d7a2e8..33e78085 100644
+--- a/src/hid/sdl3/sdl3_input_driver.cpp
++++ b/src/hid/sdl3/sdl3_input_driver.cpp
+@@ -15,6 +15,7 @@
+ #include <array>
+ #include <atomic>
+ #include <cctype>
++#include <chrono>
+ #include <mutex>
+ #include <string>
+ #include <system_error>
+@@ -402,6 +403,17 @@ void SDL3InputDriver::State::Pump() const {
+   if (!running || !events_up) {
+     return;
+   }
++  // Titles poll pads in tight loops; a pump per poll keeps the UI thread from ever sleeping.
++  // 250 pumps a second is well below a frame of input delay.
++  static std::atomic<i64> last_pump_ns{0};
++  const i64 now_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
++                         std::chrono::steady_clock::now().time_since_epoch())
++                         .count();
++  i64 last = last_pump_ns.load(std::memory_order_relaxed);
++  if (now_ns - last < 4'000'000 ||
++      !last_pump_ns.compare_exchange_strong(last, now_ns, std::memory_order_relaxed)) {
++    return;
++  }
+   std::ignore = context->RunOnUIThread([] { SDL_PumpEvents(); });
+ }
+ 
+diff --git a/src/ui/sdl3/sdl3_ui_driver.cpp b/src/ui/sdl3/sdl3_ui_driver.cpp
+index 536501ad..88410f3d 100644
+--- a/src/ui/sdl3/sdl3_ui_driver.cpp
++++ b/src/ui/sdl3/sdl3_ui_driver.cpp
+@@ -1,7 +1,11 @@
+ #include "ui/sdl3/sdl3_ui_driver.h"
+ 
++#include <algorithm>
+ #include <array>
++#include <chrono>
+ #include <cmath>
++#include <condition_variable>
++#include <mutex>
+ #include <cstring>
+ #include <format>
+ #include <optional>
+@@ -152,6 +156,10 @@ struct SDL3UIDriver::State {
+   SDL_Window* window = nullptr;
+   SDL_WindowID window_id = 0;
+   u32 wakeup_event = 0;
++  // Android: WakeUp signals this instead of pushing an event (see WaitEvents).
++  std::mutex wake_mutex;
++  std::condition_variable wake_cv;
++  bool woken = false;
+   bool event_watch = false;
+   bool fullscreen = false;
+   bool exclusive = false;
+@@ -804,6 +812,22 @@ bool SDL3UIDriver::WaitEvents(IUIEventListener& listener, u32 timeout_ms) {
+   State& s = *state_;
+   s.listener = &listener;
+   SDL_Event event;
++#if REX_PLATFORM_ANDROID
++  // SDL's Android wait does not sleep: queuing its poll sentinel wakes the wait at once, so it
++  // spins on the clock for the whole timeout. Drain the queue, then sleep on our own wake signal
++  // for at most 4 ms, which keeps SDL's input and lifecycle pumped at 250 Hz.
++  bool any = false;
++  while (SDL_PollEvent(&event)) {
++    s.Process(event);
++    any = true;
++  }
++  if (!any && timeout_ms > 0) {
++    std::unique_lock lock(s.wake_mutex);
++    s.wake_cv.wait_for(lock, std::chrono::milliseconds(std::min<u32>(timeout_ms, 4)),
++                       [&] { return s.woken; });
++    s.woken = false;
++  }
++#else
+   const bool got = timeout_ms > 0 ? SDL_WaitEventTimeout(&event, static_cast<Sint32>(timeout_ms))
+                                   : SDL_PollEvent(&event);
+   if (got) {
+@@ -812,11 +836,21 @@ bool SDL3UIDriver::WaitEvents(IUIEventListener& listener, u32 timeout_ms) {
+       s.Process(event);
+     }
+   }
++#endif
+   s.listener = nullptr;
+   return !s.quit_requested;
+ }
+ 
+ void SDL3UIDriver::WakeUp() {
++#if REX_PLATFORM_ANDROID
++  {
++    State& ws = *state_;
++    std::lock_guard lock(ws.wake_mutex);
++    ws.woken = true;
++  }
++  state_->wake_cv.notify_one();
++  return;
++#endif
+   const State& s = *state_;
+   if (s.wakeup_event == 0) {
+     return;

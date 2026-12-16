@@ -16,4 +16,9 @@ Kung Fu Panda Recompiled includes code from these projects:
   patches/rexglue-sdk. The `rexglue` command-line tool alone is GPL-2.0-or-later (it
   includes the GNU binutils PowerPC disassembler); the game build does not link it.
 
+- libadrenotools (https://github.com/bylaws/libadrenotools), BSD-2-Clause, Copyright (c)
+  2021 Billy Laws, with linkernsbypass (BSD-2-Clause). A submodule at
+  thirdparty/libadrenotools; the Android build uses it to load a Turnip (Mesa) Vulkan
+  driver the player picks. No driver is shipped.
+
 No part of DreamWorks Kung Fu Panda is included. You need your own copy of the game.

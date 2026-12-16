@@ -6,6 +6,8 @@ import android.os.Handler;
 import android.os.Looper;
 import android.os.ParcelFileDescriptor;
 import android.os.Process;
+import android.system.ErrnoException;
+import android.system.Os;
 
 import java.io.File;
 import java.io.IOException;
@@ -49,6 +51,7 @@ public class KfpActivity extends SDLActivity {
         }
         File quit = new File(getExternalFilesDir(null), QUIT_FILE);
         quit.delete();
+        useChosenDriver();
         super.onCreate(state);
         mHandler.postDelayed(new Runnable() {
             @Override
@@ -65,6 +68,28 @@ public class KfpActivity extends SDLActivity {
         new Handler(Looper.getMainLooper()).postDelayed(() ->
                 getSharedPreferences("setup", MODE_MULTI_PROCESS).edit()
                         .putBoolean(SetupActivity.KEY_BOOT_PENDING, false).apply(), 15000);
+    }
+
+    /**
+     * The Vulkan driver chosen on the Graphics tab. librexgpu-xenos-vulkan.so reads these when
+     * the game creates its Vulkan instance and loads the driver with libadrenotools, falling back
+     * to the system driver if that fails.
+     */
+    private void useChosenDriver() {
+        Drivers.Driver d = Drivers.selected(this);
+        try {
+            if (d != null) {
+                Os.setenv("REX_VULKAN_DRIVER", d.library.getAbsolutePath(), true);
+                Os.setenv("REX_ADRENOTOOLS_HOOK_DIR", getApplicationInfo().nativeLibraryDir, true);
+                // Mesa keeps compiled shaders here, so later starts skip most compiling.
+                File cache = new File(getCacheDir(), "mesa_shader_cache");
+                cache.mkdirs();
+                Os.setenv("MESA_SHADER_CACHE_DIR", cache.getAbsolutePath(), true);
+            } else {
+                Os.unsetenv("REX_VULKAN_DRIVER");
+            }
+        } catch (ErrnoException ignored) {
+        }
     }
 
     /**
