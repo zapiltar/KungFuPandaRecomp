@@ -901,12 +901,6 @@ public class SetupActivity extends Activity {
                 new String[] {"25%", "50%", "75%", "100% (original)"},
                 () -> indexOf(grass, (int) mConfig.getDouble("kfp.grass_density", 100), 3),
                 i -> mConfig.setRaw("kfp.grass_density", Integer.toString(grass[i]))));
-        final int[] reflections = {192, 256, 384};
-        quality.addView(choiceRow("Water reflections",
-                "Lower is blurrier and saves GPU power, about 4 ms at 192.",
-                new String[] {"192", "256", "384 (original)"},
-                () -> indexOf(reflections, (int) mConfig.getDouble("kfp.reflection_size", 384), 2),
-                i -> mConfig.setRaw("kfp.reflection_size", Integer.toString(reflections[i]))));
         quality.addView(choiceRow("Fast shader math",
                 "About 2 ms faster per frame. Off is exact to the Xbox 360, for comparing.",
                 new String[] {"Off", "On"},

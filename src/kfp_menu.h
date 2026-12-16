@@ -16,7 +16,6 @@ namespace kfp {
 
 /** Graphics options the hooks apply (kfp_hooks.cpp), read when the game creates its textures. */
 int ShadowMapSize();
-int ReflectionSize();
 int ShadowDistancePercent();
 /** The game's render size in percent of 1280x720 (kfp.render_scale). */
 int RenderScalePercent();

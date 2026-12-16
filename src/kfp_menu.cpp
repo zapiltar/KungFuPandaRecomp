@@ -109,8 +109,6 @@ class MenuSettings final : public rex::SettingOwner {
               rex::Range{25, 200});
   REX_SETTING(i32, grass_density, 100,
               "Grass drawn, in percent of the game's; less grass is faster", rex::Range{25, 100});
-  REX_SETTING(i32, reflection_size, 384,
-              "Water reflection width and height in pixels (the game's is 384)", rex::Range{128, 1024});
   REX_SETTING(std::string, button_map, "",
               "Controller buttons remapped, as physical=game pairs separated by commas, "
               "such as a=b,b=a. Button names: a b x y lb rb ls rs up down left right start back");
@@ -449,7 +447,7 @@ class MenuDialog final : public rex::ui::DialogBase {
     int count;
     bool restart;
   };
-  static constexpr std::array<Choice, 16> kChoices = {{
+  static constexpr std::array<Choice, 15> kChoices = {{
       {"Aspect ratio", "The game is 16:9, like the Thor's screen.", "gpu.xenos.present_letterbox",
        nullptr, {"true", "false"}, {"Original", "Stretch to screen"}, 2, false},
       {"Frame rate limit", nullptr, "gpu.frame_limit", nullptr, {"30", "60", "120", "0"},
@@ -477,8 +475,6 @@ class MenuDialog final : public rex::ui::DialogBase {
        "kfp.smooth_frames", nullptr, {"true", "false"}, {"On", "Off"}, 2, false},
       {"Shadow distance", "How far away objects still cast shadows.", "kfp.shadow_distance",
        nullptr, {"50", "75", "100", "150"}, {"50%", "75%", "100% (original)", "150%"}, 4, true},
-      {"Water reflections", "The reflections in water.", "kfp.reflection_size", nullptr,
-       {"192", "256", "384"}, {"192", "256", "384 (original)"}, 3, true},
       {"Render resolution", "The game draws at this size and is upscaled to the screen.",
        "kfp.render_scale", nullptr, {"50", "75", "100"},
        {"640x360 (0.5x)", "960x540 (0.75x)", "1280x720 (original)"}, 3, true},
@@ -533,8 +529,7 @@ class MenuDialog final : public rex::ui::DialogBase {
         rows_.push_back({Kind::kChoice, nullptr, 4});
         rows_.push_back({Kind::kChoice, nullptr, 9});
         rows_.push_back({Kind::kChoice, nullptr, 12});
-        rows_.push_back({Kind::kChoice, nullptr, 13});
-        rows_.push_back({Kind::kChoice, nullptr, 15});
+        rows_.push_back({Kind::kChoice, nullptr, 14});
         rows_.push_back({Kind::kChoice, nullptr, 8});
         if (restart_needed_) {
           rows_.push_back({Kind::kNote, "Some changes apply the next time the game starts.", 0});
@@ -945,7 +940,6 @@ rex::Result<void> RegisterMenuSettings(rex::ISettingsRegistry& settings) {
 
 i32 ShadowMapSize() { return Settings().shadow_map_size.Get(); }
 i32 RenderScalePercent() { return Settings().render_scale.Get(); }
-i32 ReflectionSize() { return Settings().reflection_size.Get(); }
 i32 ShadowDistancePercent() { return Settings().shadow_distance.Get(); }
 double FrameLimitForPacing() {
   // Called once a frame by the pacing hook; keeps the present thread's mode in step with the

@@ -18,8 +18,9 @@
 #include "kfp_menu.h"
 
 // Every render texture the game makes goes through one function (r3 usage, r4 format, r5 width,
-// r6 height). Two of them are graphics options: the 1024 x 1024 shadow map (a depth format) and
-// the 384 x 384 water reflection targets. Their passes size themselves from the textures.
+// r6 height). The 1024 x 1024 shadow map (a depth format) is a graphics option; its pass sizes
+// itself from the texture. The 384 x 384 water targets are left alone: the game places them in
+// EDRAM by their fixed size, and resizing them makes the water solid or corrupts it.
 REX_MIDASM_HOOK(KfpTextureSize, (PPCRegister& usage, PPCRegister& format, PPCRegister& width,
                                  PPCRegister& height)) {
   const u32 w = width.u32, h = height.u32;
@@ -32,8 +33,6 @@ REX_MIDASM_HOOK(KfpTextureSize, (PPCRegister& usage, PPCRegister& format, PPCReg
     auto scale = [&](u32 v) { return std::max<u32>(8, (v * percent / 100 + 4) / 8 * 8); };
     width.u64 = scale(w);
     height.u64 = scale(h);
-  } else if (w == 384 && h == 384) {
-    width.u64 = height.u64 = static_cast<u32>(kfp::ReflectionSize());
   }
 }
 REX_MIDASM_AT(KfpTextureSize, 0x8288AD88, before, r3, r4, r5, r6);
