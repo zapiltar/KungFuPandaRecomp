@@ -16,7 +16,7 @@ endif ()
 rexglue_project(kfp OUTPUT_DIR generated/default)
 
 # Host sources. src/main.cpp stays on the executable.
-set(KFP_HOST_SOURCES src/kfp_hooks.cpp)
+set(KFP_HOST_SOURCES src/kfp_hooks.cpp src/kfp_menu.cpp)
 
 # OBJECT and never STATIC, an archive drops the REX_EXPORT symbols.
 add_library(kfp_common OBJECT ${KFP_HOST_SOURCES})
@@ -24,6 +24,9 @@ rexglue_setup_host_library(kfp_common)
 
 if (WIN32)
   add_executable(kfp WIN32 src/main.cpp)
+elseif (ANDROID)
+  # SDLActivity loads libkfp.so and calls its SDL_main (see REX_DETAIL_ENTRY_POINTS).
+  add_library(kfp SHARED src/main.cpp)
 else ()
   add_executable(kfp src/main.cpp)
 endif ()

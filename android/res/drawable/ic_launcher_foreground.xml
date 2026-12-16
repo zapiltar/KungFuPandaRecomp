@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- App icon: a gold sun with a bamboo staff across it, in the app's colours. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp" android:height="108dp"
+    android:viewportWidth="108" android:viewportHeight="108">
+    <path android:fillColor="#ECBE5C"
+        android:pathData="M54,30a24,24 0,1 1,0 48a24,24 0,1 1,0 -48z" />
+    <path android:fillColor="#F6D98E"
+        android:pathData="M54,35a19,19 0,0 1,17 10.5a22,22 0,0 0,-34 0a19,19 0,0 1,17 -10.5z" />
+    <path android:strokeColor="#3A2A12" android:strokeWidth="4.5" android:strokeLineCap="round"
+        android:pathData="M30,74L78,34" />
+    <path android:strokeColor="#ECBE5C" android:strokeWidth="1.6" android:strokeLineCap="round"
+        android:pathData="M45,61.5l3,3.6 M59,49.8l3,3.6" />
+</vector>

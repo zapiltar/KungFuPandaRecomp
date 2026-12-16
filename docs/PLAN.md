@@ -162,6 +162,15 @@ Each milestone is reviewed before the next one starts.
   (optional), and a release build.
 - Finish the Start+Select menu: presets for the Thor, per-option descriptions, and a
   "restore defaults" option.
+- Achievements tab in the app: all 39 of the original Xbox 360 achievements. Names,
+  descriptions and icons are read from the player's own disc at run time (the APK ships
+  none of the game's text or art); the recompiled code catches each unlock and saves it
+  with its date.
+- Fan-patch settings (frame rate, shadow map and lighting resolution, gamma) once their
+  360 equivalents are found.
+- GPU performance on the Thor: the SDK's emulation of the 360's EDRAM (render target
+  transfers and resolves) costs about 15 screens of copying per frame in busy scenes,
+  which keeps the Adreno 740 at 99% and some levels near 13 fps even at 720p.
 
 ## Rules
 

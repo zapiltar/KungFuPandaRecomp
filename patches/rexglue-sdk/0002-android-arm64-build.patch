@@ -1,0 +1,502 @@
+diff --git a/cmake/rexglue_host_alloc_stub.cpp b/cmake/rexglue_host_alloc_stub.cpp
+index 267b0def..cb79ca48 100644
+--- a/cmake/rexglue_host_alloc_stub.cpp
++++ b/cmake/rexglue_host_alloc_stub.cpp
+@@ -4,6 +4,13 @@
+ #endif
+ #endif
+ 
++// On Android every library is dlopen'ed by the Java side, so a replacement operator new in them
++// does not interpose libc++_shared.so's: memory libc++ allocates would reach the SDK's delete.
++// Android keeps the system allocator, as sanitized builds do.
++#if defined(__ANDROID__)
++#define REX_HOST_ALLOC_SANITIZED 1
++#endif
++
+ #ifndef REX_HOST_ALLOC_SANITIZED
+ 
+ #include <cstddef>
+diff --git a/cmake/rexglue_project.cmake b/cmake/rexglue_project.cmake
+index 8bba6f69..b39b6596 100644
+--- a/cmake/rexglue_project.cmake
++++ b/cmake/rexglue_project.cmake
+@@ -94,12 +94,18 @@ macro (rexglue_project name)
+   if (REXGLUE_RECOMP_MAX_FILE_SIZE)
+     set(_rexglue_codegen_max_file_size MAX_FILE_SIZE "${REXGLUE_RECOMP_MAX_FILE_SIZE}")
+   endif ()
++  # A cross build (Android) cannot run the rexglue it builds; REXGLUE_CODEGEN_TOOL names a host one.
++  if (REXGLUE_CODEGEN_TOOL)
++    set(_rexglue_codegen_tool "${REXGLUE_CODEGEN_TOOL}")
++  else ()
++    set(_rexglue_codegen_tool $<TARGET_FILE:rex::rexglue>)
++  endif ()
+   rexglue_add_codegen(
+     ${name}_codegen
+     MANIFEST "${CMAKE_CURRENT_SOURCE_DIR}/${name}_manifest.toml"
+     OUTPUT_DIR "${CMAKE_CURRENT_SOURCE_DIR}/${_rexglue_project_OUTPUT_DIR}"
+     WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+-    TOOL $<TARGET_FILE:rex::rexglue> ${_rexglue_codegen_max_file_size}
++    TOOL ${_rexglue_codegen_tool} ${_rexglue_codegen_max_file_size}
+     SOURCES ${REXGLUE_ENTRYPOINT_GENERATED_SOURCES}
+   )
+ 
+diff --git a/include/rex/app/app.h b/include/rex/app/app.h
+index c21eed0d..1ea1ca35 100644
+--- a/include/rex/app/app.h
++++ b/include/rex/app/app.h
+@@ -492,6 +492,17 @@ REX_APP_API CLIArgList GetWindowsCommandLine();
+     return ::rex::app::detail::RunGuarded(                                                       \
+         [&] { return ::rex::app::detail::RunEntry(fn, ::rex::CLIArgList::Parse(argc, argv)); }); \
+   }
++#elif defined(__ANDROID__)
++// An app is a library that SDLActivity loads and whose SDL_main it calls; a tool (rexglue) is
++// an executable with main. Both are defined, so the same macro serves either.
++#define REX_DETAIL_ENTRY_POINTS(fn)                                                              \
++  int main(int argc, char** argv) {                                                              \
++    return ::rex::app::detail::RunGuarded(                                                       \
++        [&] { return ::rex::app::detail::RunEntry(fn, ::rex::CLIArgList::Parse(argc, argv)); }); \
++  }                                                                                              \
++  extern "C" __attribute__((visibility("default"))) int SDL_main(int argc, char** argv) {      \
++    return main(argc, argv);                                                                     \
++  }
+ #else
+ #define REX_DETAIL_ENTRY_POINTS(fn)                                                              \
+   int main(int argc, char** argv) {                                                              \
+diff --git a/include/rex/main_android.h b/include/rex/main_android.h
+new file mode 100644
+index 00000000..dcbec31a
+--- /dev/null
++++ b/include/rex/main_android.h
+@@ -0,0 +1,21 @@
++/**
++ * @file        rex/main_android.h
++ * @brief       Android helpers the POSIX platform code uses.
++ */
++#pragma once
++
++#include <rex/platform.h>
++
++#if REX_PLATFORM_ANDROID
++#include <android/api-level.h>
++
++namespace rex {
++
++/** Returns the API level of the device the process runs on. */
++inline int GetAndroidAPILevel() {
++  static const int level = android_get_device_api_level();
++  return level;
++}
++
++}  // namespace rex
++#endif
+diff --git a/include/rex/platform/native_window.h b/include/rex/platform/native_window.h
+index c30344ab..d6419511 100644
+--- a/include/rex/platform/native_window.h
++++ b/include/rex/platform/native_window.h
+@@ -20,6 +20,7 @@ struct NativeWindow {
+     kWin32,   /**< window is an HWND. */
+     kCocoa,   /**< window is an NSWindow pointer and layer a CAMetalLayer pointer. */
+     kWayland, /**< window is a wl_surface pointer and display a wl_display pointer. */
++    kAndroid, /**< window is an ANativeWindow pointer. */
+     kX11,     /**< window is an X11 Window id stored as an integer and display a Display pointer. */
+   };
+   Type type = Type::kNone;
+diff --git a/include/rex/platform/thread.h b/include/rex/platform/thread.h
+index efb1da98..82638d57 100644
+--- a/include/rex/platform/thread.h
++++ b/include/rex/platform/thread.h
+@@ -307,7 +307,9 @@ std::jthread Spawn(std::string_view name, F&& fn) {
+ #if REX_PLATFORM_MAC && !defined(_XOPEN_SOURCE)
+ #define _XOPEN_SOURCE 700
+ #endif
+-#include <ucontext.h>
++#if !REX_PLATFORM_ANDROID
++#include <ucontext.h>  // bionic has the type but not getcontext/makecontext/swapcontext
++#endif
+ #include <cstdint>
+ #include <vector>
+ #endif
+@@ -351,12 +353,18 @@ struct REX_API Fiber {
+   void* handle_ = nullptr;
+   bool is_thread_fiber_ = false;
+ #elif REX_PLATFORM_LINUX || REX_PLATFORM_MAC
++#if REX_PLATFORM_ANDROID
++  void* sp_ = nullptr;  // saved stack pointer of a suspended fiber (see fiber_posix.cpp)
++#else
+   ucontext_t context_{};
++#endif
+   std::vector<u8> stack_;
+   void (*entry_)(void*) = nullptr;
+   void* arg_ = nullptr;
+   bool is_thread_fiber_ = false;
+ 
++ public:
++  /** Runs the entry of the current fiber. Called once, on the fiber's first switch-in. */
+   static void Trampoline();
+ #endif
+ };
+diff --git a/src/base/CMakeLists.txt b/src/base/CMakeLists.txt
+index 91d0546c..c8ace9ae 100644
+--- a/src/base/CMakeLists.txt
++++ b/src/base/CMakeLists.txt
+@@ -166,6 +166,9 @@ target_include_directories(
+ 
+ if (APPLE)
+   target_link_libraries(rexbase PRIVATE pthread)
++elseif (ANDROID)
++  # bionic's libc holds pthread and rt; libandroid for ASharedMemory, liblog for logcat.
++  target_link_libraries(rexbase PRIVATE dl android log)
+ elseif (UNIX)
+   target_link_libraries(rexbase PRIVATE pthread rt dl)
+ endif ()
+diff --git a/src/base/fiber_posix.cpp b/src/base/fiber_posix.cpp
+index 56268eb0..e79ccc41 100644
+--- a/src/base/fiber_posix.cpp
++++ b/src/base/fiber_posix.cpp
+@@ -13,6 +13,8 @@
+ #endif
+ 
+ #include <cassert>
++#include <cstdlib>
++#include <cstring>
+ #include <memory>
+ 
+ namespace rex::platform {
+@@ -25,6 +27,93 @@ Fiber* Fiber::GetCurrent() {
+   return g_current_fiber;
+ }
+ 
++#if REX_PLATFORM_ANDROID
++// Bionic has no getcontext/makecontext/swapcontext. A switch saves the AAPCS64 callee-saved
++// registers (x19-x30, d8-d15) on the current stack, stores the stack pointer and loads the
++// target's. A new fiber's stack is laid out as if it had been switched out, with x30 pointing
++// at rex_fiber_start, which calls Fiber::Trampoline.
++extern "C" void rex_fiber_swap(void** save_sp, void* load_sp);
++extern "C" void rex_fiber_start();
++extern "C" void rex_fiber_start_c() {
++  Fiber::Trampoline();
++  std::abort();  // a fiber entry must never return
++}
++asm(R"(
++  .text
++  .p2align 2
++  .globl rex_fiber_swap
++  .type rex_fiber_swap, %function
++rex_fiber_swap:
++  sub sp, sp, #160
++  stp x19, x20, [sp, #0]
++  stp x21, x22, [sp, #16]
++  stp x23, x24, [sp, #32]
++  stp x25, x26, [sp, #48]
++  stp x27, x28, [sp, #64]
++  stp x29, x30, [sp, #80]
++  stp d8, d9, [sp, #96]
++  stp d10, d11, [sp, #112]
++  stp d12, d13, [sp, #128]
++  stp d14, d15, [sp, #144]
++  mov x2, sp
++  str x2, [x0]
++  mov sp, x1
++  ldp x19, x20, [sp, #0]
++  ldp x21, x22, [sp, #16]
++  ldp x23, x24, [sp, #32]
++  ldp x25, x26, [sp, #48]
++  ldp x27, x28, [sp, #64]
++  ldp x29, x30, [sp, #80]
++  ldp d8, d9, [sp, #96]
++  ldp d10, d11, [sp, #112]
++  ldp d12, d13, [sp, #128]
++  ldp d14, d15, [sp, #144]
++  add sp, sp, #160
++  ret
++  .size rex_fiber_swap, .-rex_fiber_swap
++
++  .p2align 2
++  .globl rex_fiber_start
++  .type rex_fiber_start, %function
++rex_fiber_start:
++  mov x29, #0
++  bl rex_fiber_start_c
++  brk #0
++  .size rex_fiber_start, .-rex_fiber_start
++)");
++
++Fiber* Fiber::ConvertCurrentThread() {
++  auto f = std::make_unique<Fiber>();
++  f->is_thread_fiber_ = true;
++  g_current_fiber = f.get();
++  return f.release();
++}
++
++Fiber* Fiber::Create(size_t stack_size, void (*entry)(void*), void* arg) {
++  auto f = std::make_unique<Fiber>();
++  f->entry_ = entry;
++  f->arg_ = arg;
++  f->stack_.resize(stack_size);
++  uintptr_t top = reinterpret_cast<uintptr_t>(f->stack_.data() + f->stack_.size()) & ~uintptr_t(15);
++  auto* frame = reinterpret_cast<uint64_t*>(top - 160);
++  std::memset(frame, 0, 160);
++  frame[11] = reinterpret_cast<uint64_t>(&rex_fiber_start);  // x30 slot ([sp, #88])
++  f->sp_ = frame;
++  return f.release();
++}
++
++/*static*/ void Fiber::Trampoline() {
++  Fiber* f = g_current_fiber;
++  f->entry_(f->arg_);
++}
++
++void Fiber::SwitchTo(Fiber* target) {
++  Fiber* from = g_current_fiber;
++  g_current_fiber = target;
++  rex_fiber_swap(&from->sp_, target->sp_);
++}
++
++#else
+ Fiber* Fiber::ConvertCurrentThread() {
+   auto f = std::make_unique<Fiber>();
+   if (getcontext(&f->context_) == -1) {
+@@ -62,6 +151,8 @@ void Fiber::SwitchTo(Fiber* target) {
+   swapcontext(&from->context_, &target->context_);
+ }
+ 
++#endif  // REX_PLATFORM_ANDROID
++
+ void Fiber::Destroy() {
+   if (is_thread_fiber_) {
+     if (g_current_fiber == this) {
+diff --git a/src/base/memory_posix.cpp b/src/base/memory_posix.cpp
+index ab06f5ee..bc900807 100644
+--- a/src/base/memory_posix.cpp
++++ b/src/base/memory_posix.cpp
+@@ -57,13 +57,15 @@ static_assert(sizeof(off_t) == 8);
+ 
+ #include <linux/ashmem.h>
+ 
++#include <rex/main_android.h>
++
+ #endif
+ 
+ namespace rex {
+ namespace memory {
+ 
+ /** Builds a shm_open name from a path, hashing long names on macOS (31 character limit). */
+-static std::string BuildSHMName(const std::filesystem::path& path) {
++[[maybe_unused]] static std::string BuildSHMName(const std::filesystem::path& path) {
+   std::string name = path.string();
+   for (char& c : name) {
+     if (c == '/') {
+@@ -100,6 +102,8 @@ void AndroidInitialize() {
+     }
+   }
+ }
++// Nothing in the SDK calls AndroidInitialize any more; run it when the library loads.
++[[maybe_unused]] static const bool kAndroidInitialized = (AndroidInitialize(), true);
+ 
+ void AndroidShutdown() {
+   android_ASharedMemory_create_ = nullptr;
+@@ -334,7 +338,8 @@ bool QueryProtect(void* base_address, size_t& length, PageAccess& access_out) {
+ }
+ 
+ FileMappingHandle CreateFileMappingHandle(const std::filesystem::path& path, size_t length,
+-                                          PageAccess access, [[maybe_unused]] bool commit) {
++                                          [[maybe_unused]] PageAccess access,
++                                          [[maybe_unused]] bool commit) {
+ #if REX_PLATFORM_ANDROID
+   if (android_ASharedMemory_create_) {
+     int sharedmem_fd = android_ASharedMemory_create_(path.c_str(), length);
+@@ -419,7 +424,8 @@ void RemoveStaleFileMappings([[maybe_unused]] std::string_view prefix) {
+ #endif
+ }
+ 
+-void CloseFileMappingHandle(FileMappingHandle handle, const std::filesystem::path& path) {
++void CloseFileMappingHandle(FileMappingHandle handle,
++                            [[maybe_unused]] const std::filesystem::path& path) {
+   close(handle);
+ #if !REX_PLATFORM_ANDROID
+   auto full_path = BuildSHMName(path);
+diff --git a/src/base/threading_posix.cpp b/src/base/threading_posix.cpp
+index a7cbfacf..c1c6015f 100644
+--- a/src/base/threading_posix.cpp
++++ b/src/base/threading_posix.cpp
+@@ -134,6 +134,8 @@ void AndroidInitialize() {
+     }
+   }
+ }
++// Nothing in the SDK calls AndroidInitialize any more; run it when the library loads.
++[[maybe_unused]] static const bool kAndroidInitialized = (AndroidInitialize(), true);
+ 
+ void AndroidShutdown() {
+   g_android_pthread_getname_np = nullptr;
+@@ -451,7 +453,7 @@ class WaitRegistration : public NonCopyable {
+ class PosixConditionBase {
+  public:
+   PosixConditionBase() {
+-#if REX_PLATFORM_LINUX
++#if REX_PLATFORM_LINUX && !REX_PLATFORM_ANDROID  // bionic has no robust mutexes
+     pthread_mutexattr_t attr;
+     if (pthread_mutexattr_init(&attr) == 0) {
+       if (pthread_mutexattr_setrobust(&attr, PTHREAD_MUTEX_ROBUST) == 0) {
+@@ -682,7 +684,7 @@ class PosixConditionBase {
+ 
+  private:
+   bool Lock() {
+-#if REX_PLATFORM_LINUX
++#if REX_PLATFORM_LINUX && !REX_PLATFORM_ANDROID
+     auto native_mutex = static_cast<pthread_mutex_t*>(mutex_.native_handle());
+     const int result = pthread_mutex_lock(native_mutex);
+     if (result == EOWNERDEAD) {
+@@ -1222,21 +1224,9 @@ class PosixCondition<Thread> : public PosixConditionBase {
+     auto result = std::array<char, 17>{'\0'};
+     std::unique_lock lock(state_mutex_);
+     if (state_ != State::kUninitialized && state_ != State::kFinished) {
+-#if REX_PLATFORM_ANDROID
+-      // Below API 26 pthread_getname_np is absent, so the name is stored in this object.
+-      if (g_android_pthread_getname_np) {
+-        if (g_android_pthread_getname_np(thread_, result.data(), result.size() - 1) != 0) {
+-          REX_ASSERT_ALWAYS();
+-        }
+-      } else {
+-        std::lock_guard<std::mutex> lock(android_pre_api_26_name_mutex_);
+-        rex::copy_truncating(result.data(), android_pre_api_26_name_, result.size());
+-      }
+-#else
+       if (pthread_getname_np(thread_, result.data(), result.size() - 1) != 0) {
+         REX_ASSERT_ALWAYS();
+       }
+-#endif
+     }
+     return std::string(result.data());
+   }
+@@ -1252,22 +1242,10 @@ class PosixCondition<Thread> : public PosixConditionBase {
+       }
+ #else
+       pthread_setname_np(thread_, std::string(name).c_str());
+-#endif
+-#if REX_PLATFORM_ANDROID
+-      SetAndroidPreAPI26Name(name);
+ #endif
+     }
+   }
+ 
+-#if REX_PLATFORM_ANDROID
+-  void SetAndroidPreAPI26Name(const std::string_view name) {
+-    if (g_android_pthread_getname_np) {
+-      return;
+-    }
+-    std::lock_guard<std::mutex> lock(android_pre_api_26_name_mutex_);
+-    rex::copy_truncating(android_pre_api_26_name_, name, rex::CountOf(android_pre_api_26_name_));
+-  }
+-#endif
+ 
+ #if defined(__APPLE__)
+   u32 GetSystemID() const { return static_cast<u32>(pthread_mach_thread_np(thread_)); }
+@@ -2293,11 +2271,6 @@ void SetCurrentThreadName(const std::string_view name) {
+ #else
+   pthread_setname_np(pthread_self(), std::string(name).c_str());
+ #endif
+-#if REX_PLATFORM_ANDROID
+-  if (!g_android_pthread_getname_np && current_thread) {
+-    current_thread->GetCondition().SetAndroidPreAPI26Name(name);
+-  }
+-#endif
+ }
+ 
+ void SetCurrentThreadPriority(i32 priority) {
+diff --git a/src/gpu/CMakeLists.txt b/src/gpu/CMakeLists.txt
+index ce26b833..7ba9a85a 100644
+--- a/src/gpu/CMakeLists.txt
++++ b/src/gpu/CMakeLists.txt
+@@ -16,7 +16,7 @@ target_include_directories(
+ )
+ rexglue_add_version_resource(rexgpu DESCRIPTION "ReXGlue graphics")
+ 
+-if (NOT WIN32 AND NOT APPLE)
++if (NOT WIN32 AND NOT APPLE AND NOT ANDROID)
+   find_package(PkgConfig REQUIRED)
+   pkg_check_modules(X11_XCB REQUIRED x11-xcb)
+   pkg_check_modules(WAYLAND REQUIRED wayland-client)
+diff --git a/src/gpu/xenos/host/surface.cpp b/src/gpu/xenos/host/surface.cpp
+index e902a8aa..66f0c7ee 100644
+--- a/src/gpu/xenos/host/surface.cpp
++++ b/src/gpu/xenos/host/surface.cpp
+@@ -18,6 +18,8 @@ Surface::TypeIndex NativeSurface::GetType() const {
+       return kTypeIndexXCBWindow;
+     case NativeWindow::Type::kCocoa:
+       return kTypeIndexCAMetalLayer;
++    case NativeWindow::Type::kAndroid:
++      return kTypeIndexAndroidNativeWindow;
+     default:
+       return kTypeIndexWin32HWND;
+   }
+diff --git a/src/gpu/xenos/host/surface.h b/src/gpu/xenos/host/surface.h
+index 00cbec2f..07f009fc 100644
+--- a/src/gpu/xenos/host/surface.h
++++ b/src/gpu/xenos/host/surface.h
+@@ -36,6 +36,7 @@ class Surface : public rex::NonCopyable {
+     kTypeIndexXCBWindow,
+     kTypeIndexWin32HWND,
+     kTypeIndexCAMetalLayer, /**< Presented via MoltenVK with VK_EXT_metal_surface. */
++    kTypeIndexAndroidNativeWindow, /**< VK_KHR_android_surface. */
+   };
+   /** Bit mask of `TypeIndex` values, 1 bit per surface type. */
+   using TypeFlags = u32;
+@@ -44,6 +45,7 @@ class Surface : public rex::NonCopyable {
+     kTypeFlagXCBWindow = static_cast<TypeFlags>(1) << kTypeIndexXCBWindow,
+     kTypeFlagWin32HWND = static_cast<TypeFlags>(1) << kTypeIndexWin32HWND,
+     kTypeFlagCAMetalLayer = static_cast<TypeFlags>(1) << kTypeIndexCAMetalLayer,
++    kTypeFlagAndroidNativeWindow = static_cast<TypeFlags>(1) << kTypeIndexAndroidNativeWindow,
+   };
+ 
+   virtual ~Surface() = default;
+diff --git a/src/gpu/xenos/host/vulkan/vulkan_presenter.cpp b/src/gpu/xenos/host/vulkan/vulkan_presenter.cpp
+index 315fe5dd..5d52260c 100644
+--- a/src/gpu/xenos/host/vulkan/vulkan_presenter.cpp
++++ b/src/gpu/xenos/host/vulkan/vulkan_presenter.cpp
+@@ -160,6 +160,11 @@ gpu::Surface::TypeFlags VulkanPresenter::GetSurfaceTypesSupportedByInstance(
+     type_flags |= gpu::Surface::kTypeFlagWin32HWND;
+   }
+ #endif
++#if REX_PLATFORM_ANDROID
++  if (instance_extensions.ext_KHR_android_surface) {
++    type_flags |= gpu::Surface::kTypeFlagAndroidNativeWindow;
++  }
++#endif
+ #if REX_PLATFORM_MAC
+   if (instance_extensions.ext_EXT_metal_surface) {
+     type_flags |= gpu::Surface::kTypeFlagCAMetalLayer;
+@@ -326,6 +331,18 @@ VulkanPresenter::ConnectOrReconnectPaintingToSurfaceFromUIThread(
+             instance, &surface_create_info, nullptr, &paint_context_.vulkan_surface);
+       } break;
+ #endif
++#if REX_PLATFORM_ANDROID
++      case gpu::Surface::kTypeIndexAndroidNativeWindow: {
++        auto& android_surface = static_cast<const gpu::NativeSurface&>(new_surface);
++        VkAndroidSurfaceCreateInfoKHR surface_create_info;
++        surface_create_info.sType = VK_STRUCTURE_TYPE_ANDROID_SURFACE_CREATE_INFO_KHR;
++        surface_create_info.pNext = nullptr;
++        surface_create_info.flags = 0;
++        surface_create_info.window = static_cast<ANativeWindow*>(android_surface.GetHWND());
++        vulkan_surface_create_result = ifn.vkCreateAndroidSurfaceKHR(
++            instance, &surface_create_info, nullptr, &paint_context_.vulkan_surface);
++      } break;
++#endif
+ #if REX_PLATFORM_MAC
+       case gpu::Surface::kTypeIndexCAMetalLayer: {
+         auto& metal_surface = static_cast<const gpu::NativeSurface&>(new_surface);
+diff --git a/src/ui/sdl3/sdl3_ui_driver.cpp b/src/ui/sdl3/sdl3_ui_driver.cpp
+index febd5c3b..536501ad 100644
+--- a/src/ui/sdl3/sdl3_ui_driver.cpp
++++ b/src/ui/sdl3/sdl3_ui_driver.cpp
+@@ -762,6 +762,11 @@ Result<NativeWindow> SDL3UIDriver::GetNativeWindow() const {
+     result.window = hwnd;
+     return result;
+   }
++  if (void* aw = SDL_GetPointerProperty(props, SDL_PROP_WINDOW_ANDROID_WINDOW_POINTER, nullptr)) {
++    result.type = NativeWindow::Type::kAndroid;
++    result.window = aw;
++    return result;
++  }
+   if (void* ns = SDL_GetPointerProperty(props, SDL_PROP_WINDOW_COCOA_WINDOW_POINTER, nullptr)) {
+     result.type = NativeWindow::Type::kCocoa;
+     result.window = ns;
