@@ -203,13 +203,6 @@ final class GameBuilder {
                 throw new IOException("default.xex is not on the disc image");
             }
             reader.extract(xex, new File(game, "default.xex"));
-
-            // The shaders the game is known to use, from this disc, so the game compiles them
-            // while it starts instead of stalling on each new effect.
-            mListener.onProgress("Preparing shaders", 0, 0);
-            int shaders = ShaderPrep.prepare(mContext, ch);
-            mLog.append(shaders < 0 ? "shaders: this disc does not match the recipe\n"
-                    : "shaders: added " + shaders + "\n");
         }
 
         mListener.onProgress("Unpacking the SDK", 0, 0);
@@ -220,6 +213,19 @@ final class GameBuilder {
         mListener.onProgress("Recompiling the game code", 0, 0);
         run(Arrays.asList(mNativeDir + "/librexglue_cli.so", "codegen", "kfp_manifest.toml"), mWork, true);
         new File(game, "default.xex").delete();
+
+        // The shaders the game is known to use, from this disc and the executable image codegen
+        // wrote, so the game compiles them while it starts instead of stalling on new effects.
+        mListener.onProgress("Preparing shaders", 0, 0);
+        File image = new File(game, "default.image.bin");
+        try (ParcelFileDescriptor copy = disc.dup();
+                FileInputStream in = new FileInputStream(copy.getFileDescriptor())) {
+            int shaders = ShaderPrep.prepare(mContext, in.getChannel(), image);
+            mLog.append(shaders < 0 ? "shaders: this disc does not match the recipe\n"
+                    : "shaders: added " + shaders + "\n");
+        } finally {
+            image.delete();
+        }
 
         File gen = new File(mWork, "generated/default");
         List<String> sources = new ArrayList<>();
@@ -351,6 +357,8 @@ final class GameBuilder {
         ProcessBuilder pb = new ProcessBuilder(cmd).directory(dir).redirectErrorStream(true);
         pb.environment().put("LD_LIBRARY_PATH", mNativeDir);
         pb.environment().put("TMPDIR", mContext.getCacheDir().getPath());
+        // codegen also writes the decrypted image, for the shaders in it (ShaderPrep).
+        pb.environment().put("REXGLUE_DUMP_IMAGE", new File(mWork, "game/default.image.bin").getPath());
         Process p = pb.start();
         StringBuilder out = new StringBuilder();
         try (BufferedReader r = new BufferedReader(new InputStreamReader(p.getInputStream(), StandardCharsets.UTF_8))) {

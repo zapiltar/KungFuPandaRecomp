@@ -57,15 +57,24 @@ public class KfpActivity extends SDLActivity {
         if (sDisc != null && ShaderPrep.needed(this)) {
             try (ParcelFileDescriptor copy = sDisc.dup();
                     FileInputStream in = new FileInputStream(copy.getFileDescriptor())) {
-                ShaderPrep.prepare(this, in.getChannel());
+                ShaderPrep.prepare(this, in.getChannel(), null);
             } catch (IOException | RuntimeException e) {
                 android.util.Log.w("kfp", "shader recipe: " + e);
             }
         }
         // 30 fps is the default until the renderer can hold 60 in busy scenes.
         GameConfig config = new GameConfig(this);
+        boolean changed = false;
         if (config.get("gpu.frame_limit", null) == null) {
             config.setRaw("gpu.frame_limit", "30.0");
+            changed = true;
+        }
+        // Measured on the Thor: about 2 ms a frame, no visible difference in this game.
+        if (config.get("gpu.xenos.fast_shader_math", null) == null) {
+            config.setRaw("gpu.xenos.fast_shader_math", "true");
+            changed = true;
+        }
+        if (changed) {
             config.save();
         }
         super.onCreate(state);

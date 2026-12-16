@@ -811,6 +811,15 @@ public class SetupActivity extends Activity {
     interface IntSupplier { int get(); }
     interface IntConsumer { void accept(int v); }
 
+    private static int indexOf(int[] values, int v, int fallback) {
+        for (int i = 0; i < values.length; i++) {
+            if (values[i] == v) {
+                return i;
+            }
+        }
+        return fallback;
+    }
+
     private static int indexOf(double[] values, double v, int fallback) {
         for (int i = 0; i < values.length; i++) {
             if (values[i] == v) return i;
@@ -836,6 +845,17 @@ public class SetupActivity extends Activity {
                 new String[] {"30 fps", "60 fps", "120 fps", "Off"},
                 () -> indexOf(fps, mConfig.getDouble("gpu.frame_limit", 30), 0),
                 i -> mConfig.setRaw("gpu.frame_limit", fps[i] + "")));
+        final int[] queued = {1, 2, 3};
+        display.addView(choiceRow("Queued frames",
+                "Frames drawn ahead of the screen. Fewer lowers input delay; 1 may cost some frame rate.",
+                new String[] {"1", "2", "3 (original)"},
+                () -> indexOf(queued, (int) mConfig.getDouble("gpu.vulkan.frames_queued", 3), 2),
+                i -> mConfig.setRaw("gpu.vulkan.frames_queued", Integer.toString(queued[i]))));
+        display.addView(choiceRow("Smooth frame pacing",
+                "Holds the game to the frame rate limit so every frame is shown evenly.",
+                new String[] {"On", "Off"},
+                () -> mConfig.getBool("kfp.smooth_frames", true) ? 0 : 1,
+                i -> mConfig.setRaw("kfp.smooth_frames", i == 0 ? "true" : "false")));
         display.addView(choiceRow("VSync", "Stops tearing. Off can lower input delay.",
                 new String[] {"On", "Off"},
                 () -> mConfig.getBool("gpu.vsync", true) ? 0 : 1,
@@ -864,6 +884,28 @@ public class SetupActivity extends Activity {
                     return 0;
                 },
                 i -> mConfig.setString("gpu.xenos.swap_post_effect", effects[i])));
+        final int[] shadows = {512, 1024, 2048};
+        quality.addView(choiceRow("Shadow quality", "Sharper shadows need more GPU power.",
+                new String[] {"512", "1024 (original)", "2048"},
+                () -> indexOf(shadows, (int) mConfig.getDouble("kfp.shadow_map_size", 1024), 1),
+                i -> mConfig.setRaw("kfp.shadow_map_size", Integer.toString(shadows[i]))));
+        final int[] distances = {50, 75, 100, 150};
+        quality.addView(choiceRow("Shadow distance",
+                "How far away objects still cast shadows. 50% roughly halves the shadow work.",
+                new String[] {"50%", "75%", "100% (original)", "150%"},
+                () -> indexOf(distances, (int) mConfig.getDouble("kfp.shadow_distance", 100), 2),
+                i -> mConfig.setRaw("kfp.shadow_distance", Integer.toString(distances[i]))));
+        final int[] reflections = {192, 256, 384};
+        quality.addView(choiceRow("Water reflections",
+                "Lower is blurrier and saves GPU power, about 4 ms at 192.",
+                new String[] {"192", "256", "384 (original)"},
+                () -> indexOf(reflections, (int) mConfig.getDouble("kfp.reflection_size", 384), 2),
+                i -> mConfig.setRaw("kfp.reflection_size", Integer.toString(reflections[i]))));
+        quality.addView(choiceRow("Fast shader math",
+                "About 2 ms faster per frame. Off is exact to the Xbox 360, for comparing.",
+                new String[] {"Off", "On"},
+                () -> mConfig.getBool("gpu.xenos.fast_shader_math", true) ? 1 : 0,
+                i -> mConfig.setRaw("gpu.xenos.fast_shader_math", i == 1 ? "true" : "false")));
         col.addView(quality, gap(14));
 
         mDriverCard = card();

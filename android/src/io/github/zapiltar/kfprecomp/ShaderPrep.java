@@ -59,59 +59,91 @@ final class ShaderPrep {
             File stamp = new File(storageDir(context), STAMP);
             return !stamp.exists()
                     || !new String(Files.readAllBytes(stamp.toPath()), StandardCharsets.US_ASCII)
-                            .equals(recipeId(recipe(context)));
+                            .startsWith(recipeId(recipe(context)));
         } catch (IOException e) {
             return true;
         }
     }
 
+    /** Reads one of the recipe's sources, or returns null when it is missing or differs. */
+    private static byte[] readSource(int kind, String name, int skip, int size, long crc,
+            FileChannel disc, File image) throws IOException {
+        byte[] data;
+        if (kind == 0) {
+            DiscReader reader = DiscReader.open(disc);
+            DiscReader.Entry entry = reader == null ? null : reader.find(name);
+            if (entry == null || entry.size <= skip) {
+                return null;
+            }
+            try (InputStream in = new InflaterInputStream(
+                    new ChannelInput(disc, entry.offset + skip, entry.size - skip), new Inflater(), 1 << 16)) {
+                data = readAll(in, size);
+            }
+        } else if (kind == 1 && image != null && image.isFile()) {
+            data = Files.readAllBytes(image.toPath());
+        } else {
+            return null;
+        }
+        if (data.length != size) {
+            return null;
+        }
+        if (crc != 0) {
+            CRC32 check = new CRC32();
+            check.update(data);
+            if (check.getValue() != crc) {
+                return null;
+            }
+        }
+        return data;
+    }
+
     /**
-     * Adds the recipe's shaders and pipelines to the storage. Returns how many shaders were
-     * added, or -1 when the disc does not match the recipe (another release of the game).
+     * Adds the recipe's shaders and pipelines to the storage. image is the decrypted executable
+     * the build's codegen wrote, or null when there is none (its shaders are then left out).
+     * Returns how many shaders were added, or -1 when the disc does not match the recipe.
      */
-    static int prepare(Context context, FileChannel disc) throws IOException {
+    static int prepare(Context context, FileChannel disc, File image) throws IOException {
         byte[] recipeBytes = recipe(context);
         ByteBuffer r = ByteBuffer.wrap(recipeBytes).order(ByteOrder.LITTLE_ENDIAN);
         byte[] magic = new byte[4];
         r.get(magic);
-        if (!new String(magic, StandardCharsets.US_ASCII).equals("KFSR") || r.getInt() != 1) {
+        if (!new String(magic, StandardCharsets.US_ASCII).equals("KFSR") || r.getInt() != 2) {
             throw new IOException("unknown shader recipe");
         }
         byte[] xshHeader = new byte[8];
         r.get(xshHeader);
         byte[] xpsoHeader = new byte[12];
         r.get(xpsoHeader);
-        byte[] name = new byte[r.getShort() & 0xFFFF];
-        r.get(name);
-        int skip = r.getInt();
-        int size = r.getInt();
-        long crc = r.getInt() & 0xFFFFFFFFL;
 
-        DiscReader reader = DiscReader.open(disc);
-        DiscReader.Entry entry = reader == null ? null
-                : reader.find(new String(name, StandardCharsets.US_ASCII));
         File dir = storageDir(context);
         if (!dir.isDirectory() && !dir.mkdirs()) {
             throw new IOException("cannot make " + dir);
         }
         File stamp = new File(dir, STAMP);
-        byte[] id = recipeId(recipeBytes).getBytes(StandardCharsets.US_ASCII);
-        if (entry == null || entry.size <= skip) {
-            Files.write(stamp.toPath(), id);  // another game or release: do not try every start
-            return -1;
-        }
-        byte[] source;
-        try (InputStream in = new InflaterInputStream(
-                new ChannelInput(disc, entry.offset + skip, entry.size - skip), new Inflater(), 1 << 16)) {
-            source = readAll(in, size);
-        }
-        CRC32 check = new CRC32();
-        check.update(source);
-        if (source.length != size || check.getValue() != crc) {
-            Log.w(TAG, "shader recipe: this disc's " + new String(name, StandardCharsets.US_ASCII)
-                    + " differs from the recipe's, skipped");
-            Files.write(stamp.toPath(), id);
-            return -1;
+        String id = recipeId(recipeBytes);
+
+        int sourceCount = r.getShort() & 0xFFFF;
+        byte[][] sources = new byte[sourceCount][];
+        boolean complete = true;
+        for (int i = 0; i < sourceCount; i++) {
+            int kind = r.get() & 0xFF;
+            byte[] name = new byte[r.getShort() & 0xFFFF];
+            r.get(name);
+            int skip = r.getInt();
+            int size = r.getInt();
+            long crc = r.getInt() & 0xFFFFFFFFL;
+            sources[i] = readSource(kind, new String(name, StandardCharsets.US_ASCII), skip, size,
+                    crc, disc, image);
+            if (sources[i] == null) {
+                complete = false;
+                Log.w(TAG, "shader recipe: " + new String(name, StandardCharsets.US_ASCII)
+                        + " is missing or differs from the recipe's; its shaders are left out");
+                if (kind == 0) {
+                    // Another game or release: do not try again every start.
+                    Files.write(stamp.toPath(), (id + "-none").getBytes(StandardCharsets.US_ASCII));
+                    return -1;
+                }
+            }
         }
 
         // Shaders: header, then {u64 hash, u32 dword count | type << 31, microcode}.
@@ -135,18 +167,35 @@ final class ShaderPrep {
         ByteArrayOutputStream add = new ByteArrayOutputStream();
         int count = r.getInt();
         int added = 0;
+        int rejected = 0;
         ByteBuffer rec = ByteBuffer.allocate(12).order(ByteOrder.LITTLE_ENDIAN);
+        CRC32 check = new CRC32();
         for (int i = 0; i < count; i++) {
             long hash = r.getLong();
             int bits = r.getInt();
+            int source = r.get() & 0xFF;
             int offset = r.getInt();
+            long crc = r.getInt() & 0xFFFFFFFFL;
             int fixes = r.getShort() & 0xFFFF;
             int bytes = (bits & 0x7FFFFFFF) * 4;
-            ByteBuffer ucode = ByteBuffer.wrap(Arrays.copyOfRange(source, offset, offset + bytes))
+            byte[] data = source < sources.length ? sources[source] : null;
+            if (data == null || offset < 0 || offset + bytes > data.length) {
+                r.position(r.position() + fixes * 6);
+                continue;
+            }
+            ByteBuffer ucode = ByteBuffer.wrap(Arrays.copyOfRange(data, offset, offset + bytes))
                     .order(ByteOrder.BIG_ENDIAN);
             for (int f = 0; f < fixes; f++) {
                 int dword = (r.getShort() & 0xFFFF) * 4;
                 ucode.putInt(dword, ucode.getInt(dword) ^ r.getInt());
+            }
+            // The game stops reading its storage at a shader whose hash is wrong, losing the
+            // rest, so only shaders that come out exactly as recorded go in.
+            check.reset();
+            check.update(ucode.array());
+            if (check.getValue() != crc) {
+                rejected++;
+                continue;
             }
             if (have.add(hash)) {
                 rec.clear();
@@ -158,16 +207,17 @@ final class ShaderPrep {
         }
         writeMerged(xsh, keep ? Arrays.copyOf(old, end) : xshHeader, add.toByteArray());
 
-        // Pipelines: header, then 68-byte records that start with their u64 hash.
+        // Pipelines: header, then 68-byte records {u64 hash, u64 vertex shader, u64 its
+        // modification, u64 pixel shader, ...}. Only those whose shaders are stored go in.
         File xpso = new File(dir, TITLE + ".fbo.vk.xpso");
         old = xpso.exists() ? Files.readAllBytes(xpso.toPath()) : new byte[0];
         keep = old.length >= 12 && Arrays.equals(Arrays.copyOf(old, 12), xpsoHeader);
-        have.clear();
+        Set<Long> pipelinesHave = new HashSet<>();
         end = 12;
         if (keep) {
             ByteBuffer b = ByteBuffer.wrap(old).order(ByteOrder.LITTLE_ENDIAN);
             for (; end + PIPELINE_RECORD <= old.length; end += PIPELINE_RECORD) {
-                have.add(b.getLong(end));
+                pipelinesHave.add(b.getLong(end));
             }
         }
         add.reset();
@@ -176,16 +226,21 @@ final class ShaderPrep {
         byte[] record = new byte[PIPELINE_RECORD];
         for (int i = 0; i < count; i++) {
             r.get(record);
-            long hash = ByteBuffer.wrap(record).order(ByteOrder.LITTLE_ENDIAN).getLong(0);
-            if (have.add(hash)) {
+            ByteBuffer b = ByteBuffer.wrap(record).order(ByteOrder.LITTLE_ENDIAN);
+            long pixel = b.getLong(24);
+            if (have.contains(b.getLong(8)) && (pixel == 0 || have.contains(pixel))
+                    && pipelinesHave.add(b.getLong(0))) {
                 add.write(record);
                 pipelines++;
             }
         }
         writeMerged(xpso, keep ? Arrays.copyOf(old, end) : xpsoHeader, add.toByteArray());
 
-        Files.write(stamp.toPath(), id);
-        Log.i(TAG, "shader recipe: added " + added + " shaders and " + pipelines + " pipelines");
+        // Without the image (a start, not a build), a later build still adds its shaders.
+        Files.write(stamp.toPath(), (complete ? id : id + "-part").getBytes(StandardCharsets.US_ASCII));
+        Log.i(TAG, "shader recipe: added " + added + " shaders and " + pipelines + " pipelines"
+                + (rejected > 0 ? ", " + rejected + " did not match" : "")
+                + (complete ? "" : " (some sources missing)"));
         return added;
     }
 

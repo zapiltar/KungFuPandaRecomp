@@ -1,0 +1,398 @@
+diff --git a/include/rex/gpu/graphics_system.h b/include/rex/gpu/graphics_system.h
+index 47adebb0..f53a968c 100644
+--- a/include/rex/gpu/graphics_system.h
++++ b/include/rex/gpu/graphics_system.h
+@@ -39,6 +39,9 @@ class REX_GPU_API GraphicsSettings final : public SettingOwner {
+   REX_SETTING(bool, vsync, true, "Wait for vertical blank when presenting");
+   REX_SETTING(f64, frame_limit, 0.0, "Most presents per second, 0 for no limit",
+               Range{0.0, 1000.0});
++  REX_SETTING(bool, title_paces_frames, false,
++              "The title holds its own swaps to frame_limit, so presents follow each new frame "
++              "instead of a separate clock");
+   REX_SETTING(f64, vblank_rate, 0.0,
+               "Guest vblank rate in Hz, 0 for the refresh rate of the title's video mode. Ignored "
+               "when vsync is off",
+diff --git a/src/codegen/project_recompiler.cpp b/src/codegen/project_recompiler.cpp
+index cea9ee7d..ac4770f4 100644
+--- a/src/codegen/project_recompiler.cpp
++++ b/src/codegen/project_recompiler.cpp
+@@ -4,6 +4,8 @@
+ #include <array>
+ #include <filesystem>
+ #include <format>
++#include <cstdlib>
++#include <fstream>
+ #include <functional>
+ #include <optional>
+ #include <span>
+@@ -441,6 +443,19 @@ Result<void> ProjectRecompiler::RunTree(const ProjectRecompilerOptions& opts,
+     return BinaryView::FromModule(*executable->GetXEX());
+   }();
+ 
++  // REXGLUE_DUMP_IMAGE=path writes the loaded image there, each section at its offset from the
++  // base address (gaps zero), for tools that read data such as shaders out of it.
++  if (const char* dump = std::getenv("REXGLUE_DUMP_IMAGE"); dump && *dump) {
++    std::vector<char> image(entry_view.GetImageSize());
++    for (const SectionView& section : entry_view.GetSections()) {
++      u64 at = u64{section.base_address} - entry_view.GetBaseAddress();
++      if (at + section.size <= image.size()) {
++        std::copy_n(reinterpret_cast<const char*>(section.data), section.size, image.data() + at);
++      }
++    }
++    std::ofstream(dump, std::ios::binary).write(image.data(), std::streamsize(image.size()));
++  }
++
+   if (tree_run) {
+     const auto digest = entry_view.GetSectionDigest();
+     if (std::ranges::all_of(digest, [](u8 byte) { return byte == 0; })) {
+diff --git a/src/gpu/present_thread.cpp b/src/gpu/present_thread.cpp
+index f743ad50..3f5813df 100644
+--- a/src/gpu/present_thread.cpp
++++ b/src/gpu/present_thread.cpp
+@@ -71,7 +71,9 @@ void GraphicsSystem::State::PresentLoop(const std::stop_token& stop) {
+ 
+     const f64 limit = owner.GetSettings().frame_limit.Get();
+     const auto now = std::chrono::steady_clock::now();
+-    if (limit > 0.0) {
++    // A title paced to the limit itself has each frame shown as it comes, so none is dropped or
++    // shown twice by a second clock.
++    if (limit > 0.0 && !owner.GetSettings().title_paces_frames.Get()) {
+       const auto period = std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+           std::chrono::duration<f64>(1.0 / limit));
+       next_present += period;
+diff --git a/src/gpu/xenos/host/vulkan/vulkan_settings.h b/src/gpu/xenos/host/vulkan/vulkan_settings.h
+index 762b5cc9..8789a83a 100644
+--- a/src/gpu/xenos/host/vulkan/vulkan_settings.h
++++ b/src/gpu/xenos/host/vulkan/vulkan_settings.h
+@@ -36,6 +36,10 @@ class VulkanSettings : public SettingOwner {
+               "Submit command buffer when PM4 primary buffer ends");
+   REX_SETTING(bool, dynamic_rendering, true,
+               "Use VK_KHR_dynamic_rendering when the device supports it, render passes otherwise");
++  REX_SETTING(i32, frames_queued, 3,
++              "Frames the CPU may submit before the GPU finishes them; fewer lowers input delay "
++              "when the GPU is the limit, but lets the CPU and GPU overlap less",
++              Range{1, 3});
+   REX_SETTING(i32, pipeline_creation_threads, -1,
+               "Number of pipeline creation threads for async pipeline creation, -1 for auto",
+               Range{-1, 32}, kRequiresRestart);
+diff --git a/src/gpu/xenos/pipeline/shader/spirv_translator.h b/src/gpu/xenos/pipeline/shader/spirv_translator.h
+index 0c11efee..a2fda7e9 100644
+--- a/src/gpu/xenos/pipeline/shader/spirv_translator.h
++++ b/src/gpu/xenos/pipeline/shader/spirv_translator.h
+@@ -396,13 +396,15 @@ class SPIRVShaderTranslator : public ShaderTranslator {
+ 
+   SPIRVShaderTranslator(const Features& features, bool native_2x_msaa_with_attachments,
+                         bool native_2x_msaa_no_attachments, bool edram_fragment_shader_interlock,
+-                        u32 draw_resolution_scale_x = 1, u32 draw_resolution_scale_y = 1)
++                        u32 draw_resolution_scale_x = 1, u32 draw_resolution_scale_y = 1,
++                        bool fast_math = false)
+       : features_(features),
+         native_2x_msaa_with_attachments_(native_2x_msaa_with_attachments),
+         native_2x_msaa_no_attachments_(native_2x_msaa_no_attachments),
+         edram_fragment_shader_interlock_(edram_fragment_shader_interlock),
+         draw_resolution_scale_x_(draw_resolution_scale_x ? draw_resolution_scale_x : 1),
+-        draw_resolution_scale_y_(draw_resolution_scale_y ? draw_resolution_scale_y : 1) {}
++        draw_resolution_scale_y_(draw_resolution_scale_y ? draw_resolution_scale_y : 1),
++        fast_math_(fast_math) {}
+ 
+   u64 GetDefaultVertexShaderModification(u32 dynamic_addressable_register_count,
+                                          Shader::HostVertexShaderType host_vertex_shader_type =
+@@ -1108,6 +1110,19 @@ class SPIRVShaderTranslator : public ShaderTranslator {
+   bool edram_fragment_shader_interlock_;
+   u32 draw_resolution_scale_x_;
+   u32 draw_resolution_scale_y_;
++  /**
++   * Translates the shaders' own ALU arithmetic as plain host math: no 0 * x = 0 guard on
++   * multiplications (the Xenos gives 0 for 0 * inf or NaN), and the driver may fuse multiply-adds.
++   * Faster, and correct for games that never multiply by inf or NaN on purpose. Position output
++   * math stays exact either way, so multipass depth still matches.
++   */
++  bool fast_math_;
++
++  /** An ALU binary operation, kept unfused unless fast_math_. */
++  spv::Id AluBinOp(spv::Op op_code, spv::Id type_id, spv::Id operand1, spv::Id operand2) {
++    return fast_math_ ? builder_->createBinOp(op_code, type_id, operand1, operand2)
++                      : builder_->CreateNoContractionBinOp(op_code, type_id, operand1, operand2);
++  }
+ 
+   bool is_depth_only_fragment_shader_ = false;
+ 
+diff --git a/src/gpu/xenos/pipeline/shader/spirv_translator_alu.cpp b/src/gpu/xenos/pipeline/shader/spirv_translator_alu.cpp
+index 55bee643..3fc4f92e 100644
+--- a/src/gpu/xenos/pipeline/shader/spirv_translator_alu.cpp
++++ b/src/gpu/xenos/pipeline/shader/spirv_translator_alu.cpp
+@@ -24,6 +24,9 @@ namespace rex::gpu {
+ 
+ spv::Id SPIRVShaderTranslator::ZeroIfAnyOperandIsZero(spv::Id value, spv::Id operand_0_abs,
+                                                       spv::Id operand_1_abs) {
++  if (fast_math_) {
++    return value;
++  }
+   StartNewBlockIfTerminated();
+   int num_components = builder_->getNumComponents(value);
+   REX_ASSERT(builder_->getNumComponents(operand_0_abs) == num_components);
+@@ -151,7 +154,7 @@ spv::Id SPIRVShaderTranslator::ProcessVectorALUOperation(const ParsedALUInstruct
+ 
+   switch (instr.vector_opcode) {
+     case xenos::ucode::AluVectorOpcode::kAdd: {
+-      return builder_->CreateNoContractionBinOp(
++      return AluBinOp(
+           spv::OpFAdd, result_type,
+           GetOperandComponents(operand_storage[0], instr.vector_operands[0],
+                                used_result_components),
+@@ -165,7 +168,7 @@ spv::Id SPIRVShaderTranslator::ProcessVectorALUOperation(const ParsedALUInstruct
+         multiplicands[i] = GetOperandComponents(operand_storage[i], instr.vector_operands[i],
+                                                 used_result_components);
+       }
+-      spv::Id result = builder_->CreateNoContractionBinOp(spv::OpFMul, result_type,
++      spv::Id result = AluBinOp(spv::OpFMul, result_type,
+                                                           multiplicands[0], multiplicands[1]);
+       u32 multiplicands_different =
+           used_result_components &
+@@ -242,7 +245,7 @@ spv::Id SPIRVShaderTranslator::ProcessVectorALUOperation(const ParsedALUInstruct
+         }
+       }
+       if (instr.vector_opcode == xenos::ucode::AluVectorOpcode::kMad) {
+-        result = builder_->CreateNoContractionBinOp(
++        result = AluBinOp(
+             spv::OpFAdd, result_type, result,
+             GetOperandComponents(operand_storage[2], instr.vector_operands[2],
+                                  used_result_components));
+@@ -273,7 +276,7 @@ spv::Id SPIRVShaderTranslator::ProcessVectorALUOperation(const ParsedALUInstruct
+                     type_float, ext_inst_glsl_std_450_, GLSLstd450NClamp,
+                     builder_->CreateUnaryBuiltinCall(type_float, ext_inst_glsl_std_450_,
+                                                      GLSLstd450Floor,
+-                                                     builder_->CreateNoContractionBinOp(
++                                                     AluBinOp(
+                                                          spv::OpFAdd, type_float, maxa_operand_0_w,
+                                                          builder_->makeFloatConstant(0.5f))),
+                     builder_->makeFloatConstant(-256.0f), builder_->makeFloatConstant(255.0f))),
+@@ -408,7 +411,7 @@ spv::Id SPIRVShaderTranslator::ProcessVectorALUOperation(const ParsedALUInstruct
+         for (unsigned int j = 0; j < 2; ++j) {
+           operand_components[j] = builder_->createCompositeExtract(operands[j], type_float, i);
+         }
+-        spv::Id product = builder_->CreateNoContractionBinOp(
++        spv::Id product = AluBinOp(
+             spv::OpFMul, type_float, operand_components[0], operand_components[1]);
+         if (different & (1 << i)) {
+           product = ZeroIfAnyOperandIsZero(
+@@ -419,10 +422,10 @@ spv::Id SPIRVShaderTranslator::ProcessVectorALUOperation(const ParsedALUInstruct
+           result = product;
+           continue;
+         }
+-        result = builder_->CreateNoContractionBinOp(spv::OpFAdd, type_float, result, product);
++        result = AluBinOp(spv::OpFAdd, type_float, result, product);
+       }
+       if (instr.vector_opcode == xenos::ucode::AluVectorOpcode::kDp2Add) {
+-        result = builder_->CreateNoContractionBinOp(
++        result = AluBinOp(
+             spv::OpFAdd, type_float, result,
+             GetOperandComponents(operand_storage[2], instr.vector_operands[2], 0b0001));
+       }
+@@ -546,7 +549,7 @@ spv::Id SPIRVShaderTranslator::ProcessVectorALUOperation(const ParsedALUInstruct
+       REX_ASSERT(id_vector_temp_.size() == used_result_component_count);
+       if (used_result_components & 0b0100) {
+         spv::Id& ma2 = id_vector_temp_[rex::BitCount(used_result_components & ((1 << 2) - 1))];
+-        ma2 = builder_->CreateNoContractionBinOp(spv::OpFMul, type_float,
++        ma2 = AluBinOp(spv::OpFMul, type_float,
+                                                  builder_->makeFloatConstant(2.0f), ma2);
+       }
+       if (used_result_component_count == 1) {
+@@ -615,7 +618,7 @@ spv::Id SPIRVShaderTranslator::ProcessVectorALUOperation(const ParsedALUInstruct
+           spv::OpLogicalAnd, type_bool,
+           builder_->createBinOp(spv::OpFOrdEqual, type_bool, operands_x[0], const_float_0),
+           builder_->createBinOp(op, type_bool, operands_x[1], const_float_0));
+-      return builder_->CreateNoContractionBinOp(
++      return AluBinOp(
+           spv::OpFAdd, type_float,
+           builder_->createTriOp(spv::OpSelect, type_float, condition,
+                                 builder_->makeFloatConstant(-1.0f), operands_x[0]),
+@@ -656,7 +659,7 @@ spv::Id SPIRVShaderTranslator::ProcessVectorALUOperation(const ParsedALUInstruct
+         operands_y[1] = (used_result_components & 0b1000)
+                             ? builder_->createCompositeExtract(operands[1], type_float, 0)
+                             : operands[1];
+-        result_y = builder_->CreateNoContractionBinOp(spv::OpFMul, type_float, operands_y[0],
++        result_y = AluBinOp(spv::OpFMul, type_float, operands_y[0],
+                                                       operands_y[1]);
+         if (!(instr.vector_operands[0].GetIdenticalComponents(instr.vector_operands[1]) & 0b0010)) {
+           result_y = ZeroIfAnyOperandIsZero(
+@@ -807,12 +810,12 @@ spv::Id SPIRVShaderTranslator::ProcessScalarALUOperation(const ParsedALUInstruct
+     case xenos::ucode::AluScalarOpcode::kSubs: {
+       spv::Id a, b;
+       GetOperandScalarXY(operand_storage[0], instr.scalar_operands[0], a, b);
+-      return builder_->CreateNoContractionBinOp(
++      return AluBinOp(
+           static_cast<spv::Op>(kOps[static_cast<size_t>(instr.scalar_opcode)]), type_float, a, b);
+     }
+     case xenos::ucode::AluScalarOpcode::kAddsPrev:
+     case xenos::ucode::AluScalarOpcode::kSubsPrev: {
+-      return builder_->CreateNoContractionBinOp(
++      return AluBinOp(
+           static_cast<spv::Op>(kOps[static_cast<size_t>(instr.scalar_opcode)]), type_float,
+           GetOperandComponents(operand_storage[0], instr.scalar_operands[0], 0b0001),
+           builder_->createLoad(var_main_previous_scalar_, spv::NoPrecision));
+@@ -820,7 +823,7 @@ spv::Id SPIRVShaderTranslator::ProcessScalarALUOperation(const ParsedALUInstruct
+     case xenos::ucode::AluScalarOpcode::kMuls: {
+       spv::Id a, b;
+       GetOperandScalarXY(operand_storage[0], instr.scalar_operands[0], a, b);
+-      spv::Id result = builder_->CreateNoContractionBinOp(spv::OpFMul, type_float, a, b);
++      spv::Id result = AluBinOp(spv::OpFMul, type_float, a, b);
+       if (a != b) {
+         result = ZeroIfAnyOperandIsZero(result, GetAbsoluteOperand(a, instr.scalar_operands[0]),
+                                         GetAbsoluteOperand(b, instr.scalar_operands[0]));
+@@ -830,7 +833,7 @@ spv::Id SPIRVShaderTranslator::ProcessScalarALUOperation(const ParsedALUInstruct
+     case xenos::ucode::AluScalarOpcode::kMulsPrev: {
+       spv::Id a = GetOperandComponents(operand_storage[0], instr.scalar_operands[0], 0b0001);
+       spv::Id ps = builder_->createLoad(var_main_previous_scalar_, spv::NoPrecision);
+-      spv::Id result = builder_->CreateNoContractionBinOp(spv::OpFMul, type_float, a, ps);
++      spv::Id result = AluBinOp(spv::OpFMul, type_float, a, ps);
+       return ZeroIfAnyOperandIsZero(
+           result, GetAbsoluteOperand(a, instr.scalar_operands[0]),
+           builder_->CreateUnaryBuiltinCall(type_float, ext_inst_glsl_std_450_, GLSLstd450FAbs, ps));
+@@ -871,7 +874,7 @@ spv::Id SPIRVShaderTranslator::ProcessScalarALUOperation(const ParsedALUInstruct
+             instr.scalar_operands[0].GetComponent(0) != instr.scalar_operands[0].GetComponent(1)
+                 ? GetOperandComponents(operand_storage[0], instr.scalar_operands[0], 0b0001)
+                 : b;
+-        product = builder_->CreateNoContractionBinOp(spv::OpFMul, type_float, a, ps);
++        product = AluBinOp(spv::OpFMul, type_float, a, ps);
+         product = ZeroIfAnyOperandIsZero(product, GetAbsoluteOperand(a, instr.scalar_operands[0]),
+                                          ps_abs);
+       }
+@@ -889,7 +892,7 @@ spv::Id SPIRVShaderTranslator::ProcessScalarALUOperation(const ParsedALUInstruct
+           instr.scalar_opcode == xenos::ucode::AluScalarOpcode::kMaxAsf) {
+         spv::Id maxa_address;
+         if (instr.scalar_opcode == xenos::ucode::AluScalarOpcode::kMaxAs) {
+-          maxa_address = builder_->CreateNoContractionBinOp(spv::OpFAdd, type_float, a,
++          maxa_address = AluBinOp(spv::OpFAdd, type_float, a,
+                                                             builder_->makeFloatConstant(0.5f));
+         } else {
+           maxa_address = a;
+@@ -957,7 +960,7 @@ spv::Id SPIRVShaderTranslator::ProcessScalarALUOperation(const ParsedALUInstruct
+                                    builder_->makeFloatConstant(-FLT_MAX), result);
+     }
+     case xenos::ucode::AluScalarOpcode::kRcpc: {
+-      spv::Id result = builder_->CreateNoContractionBinOp(
++      spv::Id result = AluBinOp(
+           spv::OpFDiv, type_float, const_float_1,
+           GetOperandComponents(operand_storage[0], instr.scalar_operands[0], 0b0001));
+       result = ReduceFloatPrecision(result, kTranscendentalMantissaBits);
+@@ -971,7 +974,7 @@ spv::Id SPIRVShaderTranslator::ProcessScalarALUOperation(const ParsedALUInstruct
+                                    builder_->makeFloatConstant(FLT_MAX), result);
+     }
+     case xenos::ucode::AluScalarOpcode::kRcpf: {
+-      spv::Id result = builder_->CreateNoContractionBinOp(
++      spv::Id result = AluBinOp(
+           spv::OpFDiv, type_float, const_float_1,
+           GetOperandComponents(operand_storage[0], instr.scalar_operands[0], 0b0001));
+       result = ReduceFloatPrecision(result, kTranscendentalMantissaBits);
+@@ -989,7 +992,7 @@ spv::Id SPIRVShaderTranslator::ProcessScalarALUOperation(const ParsedALUInstruct
+     }
+     case xenos::ucode::AluScalarOpcode::kRcp: {
+       return ReduceFloatPrecision(
+-          builder_->CreateNoContractionBinOp(
++          AluBinOp(
+               spv::OpFDiv, type_float, const_float_1,
+               GetOperandComponents(operand_storage[0], instr.scalar_operands[0], 0b0001)),
+           kTranscendentalMantissaBits);
+@@ -1052,7 +1055,7 @@ spv::Id SPIRVShaderTranslator::ProcessScalarALUOperation(const ParsedALUInstruct
+               a));
+     }
+     case xenos::ucode::AluScalarOpcode::kSetpPop: {
+-      spv::Id a_minus_1 = builder_->CreateNoContractionBinOp(
++      spv::Id a_minus_1 = AluBinOp(
+           spv::OpFSub, type_float,
+           GetOperandComponents(operand_storage[0], instr.scalar_operands[0], 0b0001),
+           const_float_1);
+@@ -1095,7 +1098,7 @@ spv::Id SPIRVShaderTranslator::ProcessScalarALUOperation(const ParsedALUInstruct
+       spv::Id operand_1 =
+           GetOperandComponents(operand_storage[1], instr.scalar_operands[1], 0b0001);
+       spv::Id result =
+-          builder_->CreateNoContractionBinOp(spv::OpFMul, type_float, operand_0, operand_1);
++          AluBinOp(spv::OpFMul, type_float, operand_0, operand_1);
+       if (!(instr.scalar_operands[0].GetIdenticalComponents(instr.scalar_operands[1]) & 0b0001)) {
+         result =
+             ZeroIfAnyOperandIsZero(result, GetAbsoluteOperand(operand_0, instr.scalar_operands[0]),
+@@ -1107,7 +1110,7 @@ spv::Id SPIRVShaderTranslator::ProcessScalarALUOperation(const ParsedALUInstruct
+     case xenos::ucode::AluScalarOpcode::kAddsc1:
+     case xenos::ucode::AluScalarOpcode::kSubsc0:
+     case xenos::ucode::AluScalarOpcode::kSubsc1: {
+-      return builder_->CreateNoContractionBinOp(
++      return AluBinOp(
+           static_cast<spv::Op>(kOps[static_cast<size_t>(instr.scalar_opcode)]), type_float,
+           GetOperandComponents(operand_storage[0], instr.scalar_operands[0], 0b0001),
+           GetOperandComponents(operand_storage[1], instr.scalar_operands[1], 0b0001));
+diff --git a/src/gpu/xenos/vulkan/command_processor.cpp b/src/gpu/xenos/vulkan/command_processor.cpp
+index 65ec4346..7260d096 100644
+--- a/src/gpu/xenos/vulkan/command_processor.cpp
++++ b/src/gpu/xenos/vulkan/command_processor.cpp
+@@ -4930,8 +4930,16 @@ bool VulkanCommandProcessor::BeginSubmission(bool is_guest_command) {
+   }
+ 
+   // The fence check reclaims transient resources early and limits queued frames.
+-  u64 await_submission =
+-      is_opening_frame ? closed_frame_submissions_[frame_current_ % kMaxFramesInFlight] : 0;
++  // Before a new frame, the frame frames_queued back must be done (kMaxFramesInFlight at most:
++  // the per-frame resources are that many deep).
++  u64 await_submission = 0;
++  if (is_opening_frame) {
++    const u64 queued = static_cast<u64>(
++        std::clamp<i32>(GetVulkanSettings().frames_queued.Get(), 1, kMaxFramesInFlight));
++    await_submission = frame_current_ >= queued
++                           ? closed_frame_submissions_[(frame_current_ - queued) % kMaxFramesInFlight]
++                           : 0;
++  }
+   CheckSubmissionFenceAndDeviceLoss(await_submission);
+   if (device_lost_ || submission_completed_ < await_submission) {
+     return false;
+diff --git a/src/gpu/xenos/vulkan/pipeline_cache.cpp b/src/gpu/xenos/vulkan/pipeline_cache.cpp
+index 0f52e62b..dfe681fd 100644
+--- a/src/gpu/xenos/vulkan/pipeline_cache.cpp
++++ b/src/gpu/xenos/vulkan/pipeline_cache.cpp
+@@ -92,7 +92,8 @@ std::unique_ptr<SPIRVShaderTranslator> VulkanPipelineCache::CreateShaderTranslat
+       render_target_cache_.IsMSAA2xNoAttachmentsSupported(),
+       render_target_cache_.GetPath() == RenderTargetCache::Path::kPixelShaderInterlock,
+       render_target_cache_.GetDrawResolutionScaleX(),
+-      render_target_cache_.GetDrawResolutionScaleY());
++      render_target_cache_.GetDrawResolutionScaleY(),
++      command_processor_.GetXenosSettings().fast_shader_math.Get());
+ }
+ 
+ bool VulkanPipelineCache::Initialize() {
+@@ -555,8 +556,20 @@ void VulkanPipelineCache::LoadVkPipelineCache(const std::filesystem::path& cache
+   std::filesystem::path dir = cache_root / "shaders" / "local";
+   std::error_code ec;
+   std::filesystem::create_directories(dir, ec);
+-  vk_pipeline_cache_path_ = dir / std::format("{:08X}.{:04X}-{:04X}-{}.vkpc", title_id,
+-                                              properties.vendorID, properties.deviceID, uuid);
++  // Settings that change the translated shaders get their own file, so entries a change leaves
++  // unused do not pile up. Files of other drivers and settings for this title are removed.
++  const bool fast_math = command_processor_.GetXenosSettings().fast_shader_math.Get();
++  vk_pipeline_cache_path_ =
++      dir / std::format("{:08X}.{:04X}-{:04X}-{}{}.vkpc", title_id, properties.vendorID,
++                        properties.deviceID, uuid, fast_math ? "-fm" : "");
++  const std::string title_prefix = std::format("{:08X}.", title_id);
++  for (const auto& entry : std::filesystem::directory_iterator(dir, ec)) {
++    const std::string name = entry.path().filename().string();
++    if (name.starts_with(title_prefix) && name.ends_with(".vkpc") &&
++        entry.path() != vk_pipeline_cache_path_) {
++      std::filesystem::remove(entry.path(), ec);
++    }
++  }
+ 
+   std::vector<u8> data;
+   {
+diff --git a/src/gpu/xenos/xenos_settings.h b/src/gpu/xenos/xenos_settings.h
+index 6296a1ac..a2be9c81 100644
+--- a/src/gpu/xenos/xenos_settings.h
++++ b/src/gpu/xenos/xenos_settings.h
+@@ -42,6 +42,10 @@ class XenosSettings : public SettingOwner {
+   REX_SETTING(std::string, dump_shaders, "", "Path to dump shaders to");
+   REX_SETTING(std::string, swap_post_effect, "none", "Swap post effect",
+               Allowed("none", "fxaa", "fxaa_extreme"), kRequiresRestart);
++  REX_SETTING(bool, fast_shader_math, false,
++              "Translate game shader arithmetic without the Xenos 0 * x = 0 rule and let the driver "
++              "fuse multiply-adds; faster, wrong only for games that rely on 0 * inf = 0",
++              kRequiresRestart);
+   REX_SETTING(bool, store_shaders, true,
+               "Keep compiled shaders on disk and load them on later runs to avoid stutter");
+   REX_SETTING(bool, mrt_edram_used_range_clamp_to_min, true,

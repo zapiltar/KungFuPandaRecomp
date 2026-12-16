@@ -7,15 +7,16 @@ when the game starts. A new install starts with empty files, so each new effect 
 the first time it is drawn.
 
 This script reads those files from a device that has played the game, finds each shader in the
-disc's global.str (zlib, after a 20 byte header), and writes a recipe: for each shader, where it
-is in the inflated global.str and which vertex fetch fields the game fills in at run time (data
-format, stride, offset; the disc copy has them zero). The recipe holds no shader code. The app
-inflates global.str from the player's own disc and rebuilds the shaders from it.
+disc's global.str (zlib, after a 20 byte header) or in the decrypted executable image, and writes
+a recipe: for each shader, where it is, which vertex fetch fields the game fills in at run time
+(data format, stride, offset; the disc copy has them zero) and a CRC32 to check the result. The
+recipe holds no shader code. The app rebuilds the shaders from the player's own disc (the image
+comes from the on-device codegen, REXGLUE_DUMP_IMAGE).
 
-Shaders not in global.str (the executable's own, or made in memory) are left out, and so are the
-pipelines that use them: those still compile when first drawn.
+Shaders found in neither (made in memory) are left out, and so are the pipelines that use them:
+those still compile when first drawn.
 
-usage: shader_recipe.py <disc.iso> <out.bin> <dir with .xsh and .fbo.vk.xpso> [more dirs...]
+usage: shader_recipe.py <disc.iso> <default.image.bin> <out.bin> <dir with .xsh and .fbo.vk.xpso>...
 """
 import os
 import struct
@@ -28,7 +29,8 @@ import xiso  # noqa: E402
 TITLE = "415607F2"
 SOURCE = "global.str"
 SOURCE_SKIP = 20
-RECIPE_VERSION = 1
+RECIPE_VERSION = 2
+SOURCE_DISC, SOURCE_IMAGE = 0, 1
 PIPELINE_RECORD = 68
 
 
@@ -94,12 +96,12 @@ def locate(src, ucode):
 
 
 def main():
-    if len(sys.argv) < 4:
+    if len(sys.argv) < 5:
         raise SystemExit(__doc__)
-    iso, out = sys.argv[1], sys.argv[2]
+    iso, image_path, out = sys.argv[1], sys.argv[2], sys.argv[3]
     xsh_header = xpso_header = None
     shaders, pipelines = {}, {}
-    for d in sys.argv[3:]:
+    for d in sys.argv[4:]:
         h, s = read_xsh(os.path.join(d, TITLE + ".xsh"))
         ph, p = read_xpso(os.path.join(d, TITLE + ".fbo.vk.xpso"))
         if xsh_header not in (None, h) or xpso_header not in (None, ph):
@@ -118,18 +120,24 @@ def main():
     else:
         raise SystemExit(f"{SOURCE} is not on the disc")
 
+    image = open(image_path, "rb").read()
+    sources = [(SOURCE_DISC, SOURCE, SOURCE_SKIP, len(src), zlib.crc32(src), src),
+               # The image is checked shader by shader only: its padding may differ by tool.
+               (SOURCE_IMAGE, "default.xex", 0, len(image), 0, image)]
     found = {}
     for h, (bits, ucode) in sorted(shaders.items()):
-        loc = locate(src, ucode)
-        if loc is None:
-            continue
-        p, fix = loc
-        rebuilt = bytearray(src[p:p + len(ucode)])
-        for k, x in fix:
-            v = struct.unpack_from(">I", rebuilt, 4 * k)[0] ^ x
-            struct.pack_into(">I", rebuilt, 4 * k, v)
-        assert bytes(rebuilt) == ucode, hex(h)
-        found[h] = (bits, p, fix)
+        for index, (_, _, _, _, _, data) in enumerate(sources):
+            loc = locate(data, ucode)
+            if loc is None:
+                continue
+            p, fix = loc
+            rebuilt = bytearray(data[p:p + len(ucode)])
+            for k, x in fix:
+                v = struct.unpack_from(">I", rebuilt, 4 * k)[0] ^ x
+                struct.pack_into(">I", rebuilt, 4 * k, v)
+            assert bytes(rebuilt) == ucode, hex(h)
+            found[h] = (bits, index, p, fix, zlib.crc32(ucode))
+            break
 
     kept = []
     for r in pipelines.values():
@@ -138,19 +146,21 @@ def main():
             kept.append(r)
 
     blob = bytearray(b"KFSR" + struct.pack("<I", RECIPE_VERSION) + xsh_header + xpso_header)
-    name = SOURCE.encode()
-    blob += struct.pack("<H", len(name)) + name
-    blob += struct.pack("<III", SOURCE_SKIP, len(src), zlib.crc32(src))
+    blob += struct.pack("<H", len(sources))
+    for kind, name, skip, size, crc, _ in sources:
+        name = name.encode()
+        blob += struct.pack("<BH", kind, len(name)) + name + struct.pack("<III", skip, size, crc)
     blob += struct.pack("<I", len(found))
-    for h, (bits, p, fix) in sorted(found.items()):
-        blob += struct.pack("<QIIH", h, bits, p, len(fix))
+    for h, (bits, index, p, fix, crc) in sorted(found.items()):
+        blob += struct.pack("<QIBIIH", h, bits, index, p, crc, len(fix))
         for k, x in fix:
             blob += struct.pack("<HI", k, x)
     blob += struct.pack("<I", len(kept))
     for r in sorted(kept):
         blob += r
     open(out, "wb").write(blob)
-    print(f"{len(found)} of {len(shaders)} shaders, {len(kept)} of {len(pipelines)} pipelines, "
+    per = [sum(1 for v in found.values() if v[1] == i) for i in range(len(sources))]
+    print(f"{len(found)} of {len(shaders)} shaders ({per[0]} disc, {per[1]} image), {len(kept)} of {len(pipelines)} pipelines, "
           f"{len(blob)} bytes -> {out}")
 
 

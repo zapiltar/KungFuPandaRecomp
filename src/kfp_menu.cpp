@@ -95,6 +95,15 @@ class MenuSettings final : public rex::SettingOwner {
   REX_SETTING(bool, show_fps, false, "Show the game's frame rate in a corner of the screen");
   REX_SETTING(bool, skip_logos, false,
               "Skip the logo movies and the copyright screen when the game starts");
+  REX_SETTING(i32, shadow_map_size, 1024,
+              "Shadow map width and height in pixels (the game's is 1024)", rex::Range{256, 4096});
+  REX_SETTING(bool, smooth_frames, true,
+              "Hold the game itself to the frame limit, so every frame is shown evenly");
+  REX_SETTING(i32, shadow_distance, 100,
+              "Shadow distance in percent of the game's (60 units unless a level sets its own)",
+              rex::Range{25, 200});
+  REX_SETTING(i32, reflection_size, 384,
+              "Water reflection width and height in pixels (the game's is 384)", rex::Range{128, 1024});
   REX_SETTING(std::string, button_map, "",
               "Controller buttons remapped, as physical=game pairs separated by commas, "
               "such as a=b,b=a. Button names: a b x y lb rb ls rs up down left right start back");
@@ -433,7 +442,7 @@ class MenuDialog final : public rex::ui::DialogBase {
     int count;
     bool restart;
   };
-  static constexpr std::array<Choice, 8> kChoices = {{
+  static constexpr std::array<Choice, 14> kChoices = {{
       {"Aspect ratio", "The game is 16:9, like the Thor's screen.", "gpu.xenos.present_letterbox",
        nullptr, {"true", "false"}, {"Original", "Stretch to screen"}, 2, false},
       {"Frame rate limit", nullptr, "gpu.frame_limit", nullptr, {"30", "60", "120", "0"},
@@ -451,6 +460,18 @@ class MenuDialog final : public rex::ui::DialogBase {
        "kfp.show_fps", nullptr, {"false", "true"}, {"Off", "On"}, 2, false},
       {"Skip boot logos", "Applies the next time the game starts.", "kfp.skip_logos", nullptr,
        {"false", "true"}, {"Off", "On"}, 2, false},
+      {"Fast shader math", "About 2 ms faster per frame. Off is exact to the Xbox 360.",
+       "gpu.xenos.fast_shader_math", nullptr, {"false", "true"}, {"Off", "On"}, 2, true},
+      {"Shadow quality", "Sharper shadows need more GPU power.", "kfp.shadow_map_size", nullptr,
+       {"512", "1024", "2048"}, {"512", "1024 (original)", "2048"}, 3, true},
+      {"Queued frames", "Fewer lowers input delay; 1 may cost some frame rate.",
+       "gpu.vulkan.frames_queued", nullptr, {"1", "2", "3"}, {"1", "2", "3 (original)"}, 3, false},
+      {"Smooth frame pacing", "Shows every frame evenly at the frame rate limit.",
+       "kfp.smooth_frames", nullptr, {"true", "false"}, {"On", "Off"}, 2, false},
+      {"Shadow distance", "How far away objects still cast shadows.", "kfp.shadow_distance",
+       nullptr, {"50", "75", "100", "150"}, {"50%", "75%", "100% (original)", "150%"}, 4, true},
+      {"Water reflections", "The reflections in water.", "kfp.reflection_size", nullptr,
+       {"192", "256", "384"}, {"192", "256", "384 (original)"}, 3, true},
   }};
 
   enum class Kind { kSection, kNote, kChoice, kAction, kBinding };
@@ -492,9 +513,15 @@ class MenuDialog final : public rex::ui::DialogBase {
         rows_.push_back({Kind::kChoice, nullptr, 0});
         rows_.push_back({Kind::kChoice, nullptr, 1});
         rows_.push_back({Kind::kChoice, nullptr, 2});
+        rows_.push_back({Kind::kChoice, nullptr, 10});
+        rows_.push_back({Kind::kChoice, nullptr, 11});
         rows_.push_back({Kind::kSection, "Image quality", 0});
         rows_.push_back({Kind::kChoice, nullptr, 3});
         rows_.push_back({Kind::kChoice, nullptr, 4});
+        rows_.push_back({Kind::kChoice, nullptr, 9});
+        rows_.push_back({Kind::kChoice, nullptr, 12});
+        rows_.push_back({Kind::kChoice, nullptr, 13});
+        rows_.push_back({Kind::kChoice, nullptr, 8});
         if (restart_needed_) {
           rows_.push_back({Kind::kNote, "Some changes apply the next time the game starts.", 0});
         }
@@ -900,6 +927,21 @@ static bool IsBootLogo(std::string_view path) {
 
 rex::Result<void> RegisterMenuSettings(rex::ISettingsRegistry& settings) {
   return settings.Register(Settings());
+}
+
+i32 ShadowMapSize() { return Settings().shadow_map_size.Get(); }
+i32 ReflectionSize() { return Settings().reflection_size.Get(); }
+i32 ShadowDistancePercent() { return Settings().shadow_distance.Get(); }
+double FrameLimitForPacing() {
+  // Called once a frame by the pacing hook; keeps the present thread's mode in step with the
+  // option, which the menu can change during play.
+  static int paced = -1;
+  const bool smooth = Settings().smooth_frames.Get();
+  if (paced != static_cast<int>(smooth)) {
+    paced = smooth;
+    SetSetting("gpu.title_paces_frames", smooth ? "true" : "false");
+  }
+  return smooth ? std::strtod(SettingText("gpu.frame_limit").c_str(), nullptr) : 0.0;
 }
 
 rex::Result<void> InstallMenu() {
