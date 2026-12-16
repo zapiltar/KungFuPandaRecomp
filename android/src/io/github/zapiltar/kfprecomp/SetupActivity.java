@@ -829,7 +829,7 @@ public class SetupActivity extends Activity {
         final double[] fps = {30, 60, 120, 0};
         display.addView(choiceRow("Frame rate limit", null,
                 new String[] {"30 fps", "60 fps", "120 fps", "Off"},
-                () -> indexOf(fps, mConfig.getDouble("gpu.frame_limit", 0), 3),
+                () -> indexOf(fps, mConfig.getDouble("gpu.frame_limit", 30), 0),
                 i -> mConfig.setRaw("gpu.frame_limit", fps[i] + "")));
         display.addView(choiceRow("VSync", "Stops tearing. Off can lower input delay.",
                 new String[] {"On", "Off"},

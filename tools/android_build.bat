@@ -4,7 +4,8 @@ rem   tools\vsenv.bat call tools\android_build.bat [Release|RelWithDebInfo]
 rem Output: out\build\android-arm64\*.so
 cd /d %~dp0..
 if not defined KFP_NDK set "KFP_NDK=D:\Claude\android-toolchain\sdk\ndk\30.0.16248370"
-for %%P in (patches\rexglue-sdk\*.patch) do (
+rem Set KFP_SKIP_PATCHES=1 while testing local SDK edits on top of the patches.
+if not defined KFP_SKIP_PATCHES for %%P in (patches\rexglue-sdk\*.patch) do (
   git -C thirdparty\rexglue-sdk apply --reverse --check "%CD%\%%P" >nul 2>&1 || (
     echo applying %%P
     git -C thirdparty\rexglue-sdk apply --whitespace=nowarn "%CD%\%%P" || exit /b 1

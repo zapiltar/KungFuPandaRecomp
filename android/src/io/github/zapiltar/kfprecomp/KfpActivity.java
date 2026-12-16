@@ -52,6 +52,12 @@ public class KfpActivity extends SDLActivity {
         File quit = new File(getExternalFilesDir(null), QUIT_FILE);
         quit.delete();
         useChosenDriver();
+        // 30 fps is the default until the renderer can hold 60 in busy scenes.
+        GameConfig config = new GameConfig(this);
+        if (config.get("gpu.frame_limit", null) == null) {
+            config.setRaw("gpu.frame_limit", "30.0");
+            config.save();
+        }
         super.onCreate(state);
         mHandler.postDelayed(new Runnable() {
             @Override
